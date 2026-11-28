@@ -37,7 +37,13 @@ public sealed record EntryRequest(Guid AccountId, Direction? Direction, long Amo
 
 public sealed record PostTransactionRequest(string? Description, IReadOnlyList<EntryRequest?>? Entries);
 
-public sealed record EntryResponse(long Id, Guid AccountId, Direction Direction, long Amount, long BalanceAfter);
+/// <param name="Id">The entry's place in the ledger's one sequence.</param>
+/// <param name="AccountId">The account it was posted to.</param>
+/// <param name="Direction">Debit or credit.</param>
+/// <param name="Amount">In minor units.</param>
+/// <param name="BalanceAfter">The account's balance once this entry was applied.</param>
+/// <param name="PaymentId">The payment it was posted for, when it was posted for exactly one.</param>
+public sealed record EntryResponse(long Id, Guid AccountId, Direction Direction, long Amount, long BalanceAfter, Guid? PaymentId);
 
 public sealed record TransactionResponse(
     Guid Id,
@@ -54,7 +60,7 @@ public sealed record TransactionResponse(
             transaction.Currency,
             transaction.PostedAt,
             transaction.ReversesTransactionId,
-            [.. transaction.Entries.OrderBy(e => e.Id).Select(e => new EntryResponse(e.Id, e.AccountId, e.Direction, e.Amount, e.BalanceAfter))]);
+            [.. transaction.Entries.OrderBy(e => e.Id).Select(e => new EntryResponse(e.Id, e.AccountId, e.Direction, e.Amount, e.BalanceAfter, e.PaymentId))]);
 }
 
 public sealed record AccountEntryResponse(
@@ -64,7 +70,8 @@ public sealed record AccountEntryResponse(
     Direction Direction,
     long Amount,
     long BalanceAfter,
-    DateTimeOffset PostedAt);
+    DateTimeOffset PostedAt,
+    Guid? PaymentId);
 
 /// <summary>One page of an account's entries, newest first. Pass <c>NextBefore</c> as <c>before</c> for the next page.</summary>
 public sealed record EntryPage(IReadOnlyList<AccountEntryResponse> Items, long? NextBefore);
@@ -75,7 +82,19 @@ public sealed record EventResponse(string Cursor, string Type, DateTimeOffset Oc
 /// <summary>A page of the event feed, oldest first. Pass <c>NextCursor</c> as <c>after</c> to continue.</summary>
 public sealed record EventPage(IReadOnlyList<EventResponse> Items, string NextCursor);
 
-public sealed record CreatePaymentRequest(PaymentRail? Rail, Guid SourceAccountId, Guid DestinationAccountId, long Amount, string? Description);
+/// <param name="Rail">instant or ach.</param>
+/// <param name="SourceAccountId">Where the money comes from.</param>
+/// <param name="DestinationAccountId">Where it goes.</param>
+/// <param name="Amount">In minor units.</param>
+/// <param name="Description">What it is for.</param>
+/// <param name="EffectiveDate">For an ACH payment, the first day a settlement run may settle it. Today if left out.</param>
+public sealed record CreatePaymentRequest(
+    PaymentRail? Rail,
+    Guid SourceAccountId,
+    Guid DestinationAccountId,
+    long Amount,
+    string? Description,
+    DateOnly? EffectiveDate = null);
 
 public sealed record ReturnPaymentRequest(string? Reason);
 
@@ -88,6 +107,7 @@ public sealed record PaymentResponse(
     long Amount,
     string Currency,
     string Description,
+    DateOnly EffectiveDate,
     Guid? SettlementTransactionId,
     Guid? ReturnTransactionId,
     string? ReturnReason,
@@ -104,11 +124,37 @@ public sealed record PaymentResponse(
             payment.Amount,
             payment.Currency,
             payment.Description,
+            payment.EffectiveDate,
             payment.SettlementTransactionId,
             payment.ReturnTransactionId,
             payment.ReturnReason,
             payment.CreatedAt,
             payment.UpdatedAt);
+}
+
+/// <param name="AsOf">Settle payments effective on or before this date. Today, in UTC, if left out.</param>
+public sealed record SettlementRunRequest(DateOnly? AsOf);
+
+public sealed record SettlementBatchResponse(Guid TransactionId, Guid DestinationAccountId, string Currency, int Payments, long Amount);
+
+public sealed record SettlementFailureResponse(Guid DestinationAccountId, string Code, string Detail);
+
+/// <param name="AsOf">The date the run settled up to.</param>
+/// <param name="PaymentsSettled">How many payments it settled.</param>
+/// <param name="Batches">One per ledger transaction it posted.</param>
+/// <param name="Failed">Groups of payments it could not settle. They are still pending.</param>
+public sealed record SettlementRunResponse(
+    DateOnly AsOf,
+    int PaymentsSettled,
+    IReadOnlyList<SettlementBatchResponse> Batches,
+    IReadOnlyList<SettlementFailureResponse> Failed)
+{
+    public static SettlementRunResponse From(SettlementRunResult result) =>
+        new(
+            result.AsOf,
+            result.PaymentsSettled,
+            [.. result.Batches.Select(b => new SettlementBatchResponse(b.TransactionId, b.DestinationAccountId, b.Currency, b.Payments, b.Amount))],
+            [.. result.Failed.Select(f => new SettlementFailureResponse(f.DestinationAccountId, f.Code, f.Detail))]);
 }
 
 public sealed record AccountMismatch(Guid AccountId, long StoredBalance, long BalanceFromEntries);

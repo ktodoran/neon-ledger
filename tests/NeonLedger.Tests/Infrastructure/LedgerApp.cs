@@ -135,16 +135,40 @@ public sealed class LedgerApp(PostgresServer server) : IAsyncLifetime
         AccountResponse source,
         AccountResponse destination,
         long amount,
-        string description = "Payment") =>
-        SendAsync("/v1/payments", key, new CreatePaymentRequest(rail, source.Id, destination.Id, amount, description));
+        string description = "Payment",
+        DateOnly? effectiveDate = null) =>
+        SendAsync("/v1/payments", key, new CreatePaymentRequest(rail, source.Id, destination.Id, amount, description, effectiveDate));
 
     /// <summary>Creates a payment that must be accepted, and returns it.</summary>
-    public async Task<PaymentResponse> CreatePaymentOkAsync(PaymentRail rail, AccountResponse source, AccountResponse destination, long amount)
+    public async Task<PaymentResponse> CreatePaymentOkAsync(
+        PaymentRail rail,
+        AccountResponse source,
+        AccountResponse destination,
+        long amount,
+        string description = "Payment",
+        DateOnly? effectiveDate = null)
     {
-        var response = await CreatePaymentAsync(NewKey(), rail, source, destination, amount);
+        var response = await CreatePaymentAsync(NewKey(), rail, source, destination, amount, description, effectiveDate);
         Assert.Equal(System.Net.HttpStatusCode.Created, response.StatusCode);
         return await ReadAsync<PaymentResponse>(response);
     }
+
+    /// <summary>
+    /// Runs settlement and returns what it did. A run settles everything due in the database,
+    /// so tests that share one look only at the batches for accounts they opened.
+    /// </summary>
+    public async Task<SettlementRunResponse> RunSettlementAsync(DateOnly? asOf = null)
+    {
+        var response = await Client.PostAsJsonAsync("/v1/settlement-runs", new SettlementRunRequest(asOf), Json, Ct);
+        Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+        return await ReadAsync<SettlementRunResponse>(response);
+    }
+
+    public async Task<TransactionResponse> GetTransactionAsync(Guid id) =>
+        (await Client.GetFromJsonAsync<TransactionResponse>($"/v1/transactions/{id}", Json, Ct))!;
+
+    /// <summary>Today on the ledger's calendar, which is UTC.</summary>
+    public static DateOnly Today => DateOnly.FromDateTime(DateTime.UtcNow);
 
     public Task<HttpResponseMessage> SettleAsync(string? key, Guid paymentId) =>
         SendAsync($"/v1/payments/{paymentId}/settle", key, body: null);

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using NeonLedger.Api;
+using NeonLedger.Domain;
 using NeonLedger.Payments;
 using NeonLedger.Tests.Infrastructure;
 using static NeonLedger.Tests.Infrastructure.LedgerApp;
@@ -137,11 +138,11 @@ public sealed class PaymentTests(LedgerApp app) : IClassFixture<LedgerApp>
     }
 
     [Fact]
-    public async Task A_return_reverses_the_settlement_and_records_why()
+    public async Task A_return_moves_the_money_back_with_a_transaction_of_its_own_and_records_why()
     {
         var payer = await app.CreateFundedAccountAsync("Payer", 1_000);
         var payee = await app.CreateAccountAsync("Payee");
-        var pending = await app.CreatePaymentOkAsync(PaymentRail.Ach, payer, payee, 400);
+        var pending = await app.CreatePaymentOkAsync(PaymentRail.Ach, payer, payee, 400, "Electric bill");
         var settled = await ReadAsync<PaymentResponse>(await app.SettleAsync(NewKey(), pending.Id));
 
         var response = await app.ReturnAsync(NewKey(), pending.Id, " R01 ");
@@ -154,8 +155,13 @@ public sealed class PaymentTests(LedgerApp app) : IClassFixture<LedgerApp>
         Assert.Equal(1_000, (await app.GetAccountAsync(payer.Id)).Balance);
         Assert.Equal(0, (await app.GetAccountAsync(payee.Id)).Balance);
 
-        var reversal = await app.Client.GetFromJsonAsync<TransactionResponse>($"/v1/transactions/{returned.ReturnTransactionId}", Json, Ct);
-        Assert.Equal(settled.SettlementTransactionId, reversal!.ReversesTransactionId);
+        // Not a reversal of the settlement: a settlement may carry other payments too.
+        var moved = await app.GetTransactionAsync(returned.ReturnTransactionId!.Value);
+        Assert.Null(moved.ReversesTransactionId);
+        Assert.Equal("Return of Electric bill", moved.Description);
+        Assert.Equal(
+            [(payee.Id, Direction.Debit, 400L, (Guid?)pending.Id), (payer.Id, Direction.Credit, 400L, (Guid?)pending.Id)],
+            moved.Entries.Select(e => (e.AccountId, e.Direction, e.Amount, e.PaymentId)));
     }
 
     [Fact]

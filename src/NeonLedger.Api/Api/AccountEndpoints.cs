@@ -149,7 +149,8 @@ public static partial class AccountEndpoints
                 entry.Direction,
                 entry.Amount,
                 entry.BalanceAfter,
-                transaction.PostedAt);
+                transaction.PostedAt,
+                entry.PaymentId);
 
         var rows = await query.Take(limit + 1).ToListAsync(cancellationToken);
         var hasMore = rows.Count > limit;

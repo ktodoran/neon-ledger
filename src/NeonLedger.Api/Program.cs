@@ -22,6 +22,7 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddScoped<LedgerService>();
 builder.Services.AddScoped<EventLog>();
 builder.Services.AddScoped<PaymentService>();
+builder.Services.AddScoped<SettlementRunner>();
 builder.Services.AddScoped<IdempotentExecutor>();
 builder.Services.AddScoped<IntegrityCheck>();
 builder.Services.AddScoped<KeyIssuer>();
@@ -90,6 +91,7 @@ app.MapGet("/v1/integrity", async (IntegrityCheck check, CancellationToken cance
 app.MapAccountEndpoints();
 app.MapTransactionEndpoints();
 app.MapPaymentEndpoints();
+app.MapSettlementEndpoints();
 app.MapEventEndpoints();
 
 await app.RunAsync();

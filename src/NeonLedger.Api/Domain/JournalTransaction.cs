@@ -37,6 +37,6 @@ public sealed class JournalTransaction
             ReversesTransactionId = reverses,
         };
 
-    public void AddEntry(Guid accountId, Direction direction, long amount, long balanceAfter) =>
-        _entries.Add(new Entry(Id, accountId, direction, amount, balanceAfter));
+    public void AddEntry(Guid accountId, Direction direction, long amount, long balanceAfter, Guid? paymentId = null) =>
+        _entries.Add(new Entry(Id, accountId, direction, amount, balanceAfter, paymentId));
 }

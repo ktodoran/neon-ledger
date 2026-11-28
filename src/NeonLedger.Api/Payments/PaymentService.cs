@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using NeonLedger.Api;
 using NeonLedger.Data;
@@ -7,7 +8,18 @@ using NeonLedger.Ledger;
 
 namespace NeonLedger.Payments;
 
-public sealed record CreatePayment(PaymentRail Rail, Guid SourceAccountId, Guid DestinationAccountId, long Amount, string Description);
+/// <summary>
+/// A payment to create. <c>EffectiveDate</c> is when a settlement run may first settle it;
+/// null means the day it is created. It is left out of the JSON when null, so a request
+/// without one hashes as it did before effective dates existed.
+/// </summary>
+public sealed record CreatePayment(
+    PaymentRail Rail,
+    Guid SourceAccountId,
+    Guid DestinationAccountId,
+    long Amount,
+    string Description,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateOnly? EffectiveDate = null);
 
 /// <summary>
 /// Payments on top of the ledger. A payment never touches a balance itself: it
@@ -24,7 +36,10 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
             ? CreateInstantAsync(command, cancellationToken)
             : CreatePendingAsync(command, cancellationToken);
 
-    /// <summary>Moves the money for a pending payment and lifts its hold in the same step.</summary>
+    /// <summary>
+    /// Moves the money for one pending payment now, whatever its effective date, and lifts its
+    /// hold in the same step. Settlement runs do the same for everything that is due, in batches.
+    /// </summary>
     public async Task<Result<Payment>> SettleAsync(Guid paymentId, CancellationToken cancellationToken)
     {
         var payment = await LockAsync(paymentId, cancellationToken);
@@ -39,7 +54,7 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
         }
 
         var posted = await ledger.PostAsync(
-            Movement(payment.Description, payment.SourceAccountId, payment.DestinationAccountId, payment.Amount),
+            Movement(payment.Description, payment.SourceAccountId, payment.DestinationAccountId, payment.Amount, payment.Id),
             new HoldRelease(payment.SourceAccountId, payment.Amount),
             cancellationToken);
         if (!posted.IsSuccess)
@@ -72,8 +87,10 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
     }
 
     /// <summary>
-    /// Sends a settled payment back by reversing its settlement. Refused if the money
-    /// is no longer in the destination account; the payment then stays settled.
+    /// Sends a settled payment back by posting the opposite movement. It is a transaction of
+    /// its own and not a reversal of the settlement, because a settlement transaction may
+    /// carry other payments too. Refused if the money is no longer in the destination
+    /// account; the payment then stays settled.
     /// </summary>
     public async Task<Result<Payment>> ReturnAsync(Guid paymentId, string reason, CancellationToken cancellationToken)
     {
@@ -93,35 +110,41 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
             return LedgerError.InvalidPaymentState(paymentId, "returned", $"it is {Name(payment.Status)}, not settled");
         }
 
-        var reversed = await ledger.ReverseAsync(payment.SettlementTransactionId!.Value, cancellationToken);
-        if (!reversed.IsSuccess)
-        {
-            return reversed.Error;
-        }
-
-        payment.Return(reversed.Value.Id, reason, clock.GetUtcNow());
-        return await SaveAsync(payment, EventTypes.PaymentReturned, cancellationToken);
-    }
-
-    private async Task<Result<Payment>> CreateInstantAsync(CreatePayment command, CancellationToken cancellationToken)
-    {
-        // The ledger checks the accounts, the currency and the funds, under its own locks.
         var posted = await ledger.PostAsync(
-            Movement(command.Description, command.SourceAccountId, command.DestinationAccountId, command.Amount),
+            Movement(ReturnDescription(payment), payment.DestinationAccountId, payment.SourceAccountId, payment.Amount, payment.Id),
             cancellationToken);
         if (!posted.IsSuccess)
         {
             return posted.Error;
         }
 
+        payment.Return(posted.Value.Id, reason, clock.GetUtcNow());
+        return await SaveAsync(payment, EventTypes.PaymentReturned, cancellationToken);
+    }
+
+    private async Task<Result<Payment>> CreateInstantAsync(CreatePayment command, CancellationToken cancellationToken)
+    {
+        // The ledger checks the accounts, the currency and the funds, under its own locks.
+        // The payment's id is chosen first so its entries can carry it.
         var now = clock.GetUtcNow();
+        var id = Guid.CreateVersion7(now);
+        var posted = await ledger.PostAsync(
+            Movement(command.Description, command.SourceAccountId, command.DestinationAccountId, command.Amount, id),
+            cancellationToken);
+        if (!posted.IsSuccess)
+        {
+            return posted.Error;
+        }
+
         var payment = Payment.Create(
+            id,
             command.Rail,
             command.SourceAccountId,
             command.DestinationAccountId,
             command.Amount,
             posted.Value.Currency,
             command.Description,
+            Today(now),
             now);
         payment.Settle(posted.Value.Id, now);
         db.Payments.Add(payment);
@@ -169,14 +192,17 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
             return LedgerError.BalanceOutOfRange(source.Id);
         }
 
+        var now = clock.GetUtcNow();
         var payment = Payment.Create(
+            Guid.CreateVersion7(now),
             command.Rail,
             source.Id,
             command.DestinationAccountId,
             command.Amount,
             source.Currency,
             command.Description,
-            clock.GetUtcNow());
+            command.EffectiveDate ?? Today(now),
+            now);
         db.Payments.Add(payment);
         return await SaveAsync(payment, EventTypes.PaymentCreated, cancellationToken);
     }
@@ -210,8 +236,17 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
     /// accounts that is a transfer; from a customer to a settlement account it is an
     /// outgoing payment; from a settlement account to a customer it is a deposit.
     /// </summary>
-    private static PostTransaction Movement(string description, Guid source, Guid destination, long amount) =>
-        new(description, [new EntryLine(source, Direction.Debit, amount), new EntryLine(destination, Direction.Credit, amount)]);
+    private static PostTransaction Movement(string description, Guid source, Guid destination, long amount, Guid paymentId) =>
+        new(description, [new EntryLine(source, Direction.Debit, amount, paymentId), new EntryLine(destination, Direction.Credit, amount, paymentId)]);
+
+    /// <summary>The ledger's calendar is UTC: a day starts and ends at midnight UTC.</summary>
+    public static DateOnly Today(DateTimeOffset now) => DateOnly.FromDateTime(now.UtcDateTime);
+
+    private static string ReturnDescription(Payment payment)
+    {
+        var description = $"Return of {payment.Description}";
+        return description.Length <= JournalTransaction.MaxDescriptionLength ? description : description[..JournalTransaction.MaxDescriptionLength];
+    }
 
     private static string Name(PaymentStatus status) => status.ToString().ToLowerInvariant();
 }

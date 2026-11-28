@@ -92,10 +92,11 @@ public sealed class DatabaseRuleTests(LedgerApp app) : IClassFixture<LedgerApp>
     [Theory]
     [InlineData("UPDATE payments SET amount = amount + 1", "cannot change")]
     [InlineData("UPDATE payments SET description = 'edited'", "cannot change")]
+    [InlineData("UPDATE payments SET effective_date = effective_date + 1", "cannot change")]
     [InlineData("UPDATE payments SET status = 'pending', settlement_transaction_id = NULL WHERE status = 'settled'", "cannot go from settled to pending")]
     [InlineData("UPDATE payments SET status = 'pending' WHERE status = 'canceled'", "cannot go from canceled to pending")]
     [InlineData("DELETE FROM payments", "cannot be deleted")]
-    [InlineData("TRUNCATE payments", "append-only")]
+    [InlineData("TRUNCATE payments CASCADE", "append-only")]
     public async Task A_payment_cannot_be_rewritten_or_moved_backward(string sql, string expected)
     {
         var payer = await app.CreateFundedAccountAsync("Payer", 1_000);

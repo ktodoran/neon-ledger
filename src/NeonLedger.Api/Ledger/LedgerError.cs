@@ -30,6 +30,9 @@ public sealed record LedgerError(string Code, string Message, int Status)
     public static LedgerError AlreadyReversed(Guid id, Guid reversalId) =>
         new("already_reversed", $"Transaction {id} was already reversed by {reversalId}.", StatusCodes.Status409Conflict);
 
+    public static LedgerError BelongsToPayment(Guid id) =>
+        new("transaction_belongs_to_payment", $"Transaction {id} settled or returned a payment. Return the payment instead of reversing it.", StatusCodes.Status409Conflict);
+
     public static LedgerError ReversalNotReversible(Guid id) =>
         new("reversal_not_reversible", $"Transaction {id} is itself a reversal and cannot be reversed.", StatusCodes.Status409Conflict);
 }

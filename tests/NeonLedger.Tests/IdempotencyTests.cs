@@ -124,6 +124,43 @@ public sealed class IdempotencyTests(LedgerApp app) : IClassFixture<LedgerApp>
         Assert.Equal(100, (await app.GetAccountAsync(payee.Id)).Balance);
     }
 
+    [Theory]
+    [InlineData("create_payment", "/v1/payments", """{"rail":"ach","sourceAccountId":"SOURCE","destinationAccountId":"DESTINATION","amount":1000,"description":"Sent before the upgrade"}""")]
+    [InlineData("post_transaction", "/v1/transactions", """{"description":"Sent before the upgrade","entries":[{"accountId":"SOURCE","direction":"debit","amount":1000},{"accountId":"DESTINATION","direction":"credit","amount":1000}]}""")]
+    public async Task A_key_stored_before_requests_grew_optional_fields_still_replays(string operation, string path, string template)
+    {
+        // Requests gained an effective date and entries a payment id. A request that has
+        // neither must hash as it always did, or a retry that straddles an upgrade is
+        // refused as a different request. The stored row below is what the old code wrote.
+        var source = await app.CreateFundedAccountAsync("Payer", 5_000);
+        var destination = await app.CreateAccountAsync("Payee");
+        var body = template.Replace("SOURCE", source.Id.ToString()).Replace("DESTINATION", destination.Id.ToString());
+        var hash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{operation}\n{body}")));
+        var key = NewKey();
+        const string stored = """{"id":"00000000-0000-7000-8000-00000000abcd","stored":"by the old code"}""";
+        await using (var connection = await app.OpenConnectionAsync())
+        {
+            await using var insert = connection.CreateCommand();
+            insert.CommandText =
+                "INSERT INTO idempotency_keys (caller_id, key, operation, request_hash, status_code, response_body, created_at) VALUES (@caller, @key, @operation, @hash, 201, @body, now())";
+            insert.Parameters.AddWithValue("caller", app.CallerId);
+            insert.Parameters.AddWithValue("key", key);
+            insert.Parameters.AddWithValue("operation", operation);
+            insert.Parameters.AddWithValue("hash", hash);
+            insert.Parameters.AddWithValue("body", stored);
+            await insert.ExecuteNonQueryAsync(Ct);
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") };
+        request.Headers.Add(Idempotent.KeyHeader, key);
+        var response = await app.Client.SendAsync(request, Ct);
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        Assert.Equal("true", Assert.Single(response.Headers.GetValues(Idempotent.ReplayedHeader)));
+        Assert.Equal(stored, await response.Content.ReadAsStringAsync(Ct));
+        Assert.Equal(5_000, (await app.GetAccountAsync(source.Id)).Balance);
+    }
+
     [Fact]
     public async Task A_write_that_fails_unexpectedly_leaves_its_key_free_for_a_retry()
     {

@@ -26,7 +26,7 @@ public enum PaymentStatus
     /// <summary>Stopped before settlement. The hold was released and no money moved.</summary>
     Canceled,
 
-    /// <summary>Settled and then sent back. The settlement was reversed.</summary>
+    /// <summary>Settled and then sent back. The money was moved back by a transaction of its own.</summary>
     Returned,
 }
 
@@ -55,10 +55,19 @@ public sealed class Payment
 
     public string Description { get; private set; } = string.Empty;
 
-    /// <summary>The ledger transaction that moved the money. Set once the payment settles.</summary>
+    /// <summary>
+    /// The first day a settlement run may settle it, as a UTC calendar date. For an instant
+    /// payment it is the day the payment was made.
+    /// </summary>
+    public DateOnly EffectiveDate { get; private set; }
+
+    /// <summary>
+    /// The ledger transaction that moved the money. Set once the payment settles. Payments
+    /// settled by one run to one account share a transaction.
+    /// </summary>
     public Guid? SettlementTransactionId { get; private set; }
 
-    /// <summary>The ledger transaction that reversed the settlement. Set if the payment is returned.</summary>
+    /// <summary>The ledger transaction that moved the money back. Set if the payment is returned.</summary>
     public Guid? ReturnTransactionId { get; private set; }
 
     /// <summary>Why it came back, for example an ACH return code such as R01.</summary>
@@ -69,18 +78,20 @@ public sealed class Payment
     public DateTimeOffset UpdatedAt { get; private set; }
 
     public static Payment Create(
+        Guid id,
         PaymentRail rail,
         Guid sourceAccountId,
         Guid destinationAccountId,
         long amount,
         string currency,
         string description,
+        DateOnly effectiveDate,
         DateTimeOffset now)
     {
         var at = Timestamps.ToStoredPrecision(now);
         return new Payment
         {
-            Id = Guid.CreateVersion7(now),
+            Id = id,
             Rail = rail,
             Status = PaymentStatus.Pending,
             SourceAccountId = sourceAccountId,
@@ -88,6 +99,7 @@ public sealed class Payment
             Amount = amount,
             Currency = currency,
             Description = description,
+            EffectiveDate = effectiveDate,
             CreatedAt = at,
             UpdatedAt = at,
         };

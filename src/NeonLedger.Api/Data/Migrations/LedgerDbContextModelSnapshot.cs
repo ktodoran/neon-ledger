@@ -170,12 +170,20 @@ namespace NeonLedger.Data.Migrations
                         .HasColumnType("character varying(6)")
                         .HasColumnName("direction");
 
+                    b.Property<Guid?>("PaymentId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("payment_id");
+
                     b.Property<Guid>("TransactionId")
                         .HasColumnType("uuid")
                         .HasColumnName("transaction_id");
 
                     b.HasKey("Id")
                         .HasName("pk_entries");
+
+                    b.HasIndex("PaymentId")
+                        .HasDatabaseName("ix_entries_payment_id")
+                        .HasFilter("payment_id IS NOT NULL");
 
                     b.HasIndex("TransactionId")
                         .HasDatabaseName("ix_entries_transaction_id");
@@ -335,6 +343,10 @@ namespace NeonLedger.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("destination_account_id");
 
+                    b.Property<DateOnly>("EffectiveDate")
+                        .HasColumnType("date")
+                        .HasColumnName("effective_date");
+
                     b.Property<string>("Rail")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -383,6 +395,10 @@ namespace NeonLedger.Data.Migrations
                     b.HasIndex("SourceAccountId", "Status")
                         .HasDatabaseName("ix_payments_source_account_id_status");
 
+                    b.HasIndex("DestinationAccountId", "EffectiveDate", "CreatedAt", "Id")
+                        .HasDatabaseName("ix_payments_due")
+                        .HasFilter("status = 'pending'");
+
                     b.ToTable("payments", null, t =>
                         {
                             t.HasCheckConstraint("ck_payments_amount_positive", "amount > 0");
@@ -421,6 +437,12 @@ namespace NeonLedger.Data.Migrations
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired()
                         .HasConstraintName("fk_entries_accounts_account_id");
+
+                    b.HasOne("NeonLedger.Payments.Payment", null)
+                        .WithMany()
+                        .HasForeignKey("PaymentId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("fk_entries_payments_payment_id");
 
                     b.HasOne("NeonLedger.Domain.JournalTransaction", null)
                         .WithMany("Entries")

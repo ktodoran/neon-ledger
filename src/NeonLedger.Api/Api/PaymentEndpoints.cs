@@ -74,12 +74,26 @@ public static class PaymentEndpoints
             errors["description"] = [$"A description can be at most {Payment.MaxDescriptionLength} characters."];
         }
 
+        // Any date is accepted for an ACH payment, including one in the past, which is simply
+        // due. Refusing by today's date would make a retry sent after midnight fail validation
+        // instead of replaying.
+        if (request.Rail == PaymentRail.Instant && request.EffectiveDate is not null)
+        {
+            errors["effectiveDate"] = ["An instant payment settles when it is created and has no effective date."];
+        }
+
         if (errors.Count > 0)
         {
             return Problems.Validation(errors);
         }
 
-        var command = new CreatePayment(request.Rail!.Value, request.SourceAccountId, request.DestinationAccountId, request.Amount, description);
+        var command = new CreatePayment(
+            request.Rail!.Value,
+            request.SourceAccountId,
+            request.DestinationAccountId,
+            request.Amount,
+            description,
+            request.EffectiveDate);
         var result = await idempotency.RunAsync(
             caller.Id,
             idempotencyKey!,

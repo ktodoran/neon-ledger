@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using NeonLedger.Api;
 using NeonLedger.Data;
@@ -6,7 +7,18 @@ using NeonLedger.Events;
 
 namespace NeonLedger.Ledger;
 
-public sealed record EntryLine(Guid AccountId, Direction Direction, long Amount);
+/// <param name="AccountId">The account the line is posted to.</param>
+/// <param name="Direction">Debit or credit.</param>
+/// <param name="Amount">In minor units.</param>
+/// <param name="PaymentId">
+/// The payment the line is posted for, if it is for exactly one. Left out of the JSON when
+/// absent, so the hash of a request that has none is what it was before payments were tracked here.
+/// </param>
+public sealed record EntryLine(
+    Guid AccountId,
+    Direction Direction,
+    long Amount,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? PaymentId = null);
 
 public sealed record PostTransaction(string Description, IReadOnlyList<EntryLine> Entries);
 
@@ -26,11 +38,15 @@ public sealed class LedgerService(LedgerDbContext db, TimeProvider clock, EventL
 
     /// <summary>Posts a balanced transaction. The command is assumed to have passed <see cref="PostTransactionValidator"/>.</summary>
     public Task<Result<JournalTransaction>> PostAsync(PostTransaction command, CancellationToken cancellationToken) =>
-        PostAsync(command, reverses: null, release: null, cancellationToken);
+        PostAsync(command, reverses: null, releases: [], cancellationToken);
 
     /// <summary>Posts a transaction and releases a hold on one of its accounts at the same time.</summary>
     public Task<Result<JournalTransaction>> PostAsync(PostTransaction command, HoldRelease release, CancellationToken cancellationToken) =>
-        PostAsync(command, reverses: null, release, cancellationToken);
+        PostAsync(command, reverses: null, [release], cancellationToken);
+
+    /// <summary>Posts a transaction and releases several holds at the same time, as a settlement batch does.</summary>
+    public Task<Result<JournalTransaction>> PostAsync(PostTransaction command, IReadOnlyList<HoldRelease> releases, CancellationToken cancellationToken) =>
+        PostAsync(command, reverses: null, releases, cancellationToken);
 
     /// <summary>
     /// Locks accounts for the rest of the database transaction, always in id order.
@@ -70,6 +86,14 @@ public sealed class LedgerService(LedgerDbContext db, TimeProvider clock, EventL
             return LedgerError.ReversalNotReversible(transactionId);
         }
 
+        // A payment's money is moved back by returning the payment, which also moves its
+        // status. Reversing the transaction here would leave a payment saying "settled"
+        // with nothing behind it, and for a settlement batch it would undo every payment in it.
+        if (await db.Payments.AnyAsync(p => p.SettlementTransactionId == transactionId || p.ReturnTransactionId == transactionId, cancellationToken))
+        {
+            return LedgerError.BelongsToPayment(transactionId);
+        }
+
         var existing = await db.Transactions
             .Where(t => t.ReversesTransactionId == transactionId)
             .Select(t => (Guid?)t.Id)
@@ -84,13 +108,13 @@ public sealed class LedgerService(LedgerDbContext db, TimeProvider clock, EventL
             .OrderBy(e => e.Id)
             .Select(e => new EntryLine(e.AccountId, e.Direction == Direction.Debit ? Direction.Credit : Direction.Debit, e.Amount))
             .ToList();
-        return await PostAsync(new PostTransaction($"Reversal of {transactionId}", mirrored), transactionId, release: null, cancellationToken);
+        return await PostAsync(new PostTransaction($"Reversal of {transactionId}", mirrored), transactionId, releases: [], cancellationToken);
     }
 
     private async Task<Result<JournalTransaction>> PostAsync(
         PostTransaction command,
         Guid? reverses,
-        HoldRelease? release,
+        IReadOnlyList<HoldRelease> releases,
         CancellationToken cancellationToken)
     {
         EnsureInTransaction();
@@ -133,26 +157,29 @@ public sealed class LedgerService(LedgerDbContext db, TimeProvider clock, EventL
 
         // Checked on the final balances, so one transaction may debit and credit the
         // same account as long as it ends with nothing overdrawn. Held funds do not
-        // count as spendable, except by the payment whose hold is being released here.
+        // count as spendable, except by the payments whose holds are being released here.
+        var released = releases
+            .GroupBy(release => release.AccountId)
+            .ToDictionary(group => group.Key, group => group.Sum(release => release.Amount));
         foreach (var account in accounts.Values)
         {
-            var held = account.Held - (release?.AccountId == account.Id ? release.Value.Amount : 0);
+            var held = account.Held - released.GetValueOrDefault(account.Id);
             if (balances[account.Id] - held < 0 && !account.AllowNegative)
             {
                 return LedgerError.InsufficientFunds(account.Id);
             }
         }
 
-        if (release is { } lifted)
+        foreach (var (accountId, amount) in released)
         {
-            accounts[lifted.AccountId].ReleaseHold(lifted.Amount);
+            accounts[accountId].ReleaseHold(amount);
         }
 
         var transaction = JournalTransaction.Create(command.Description, currency, reverses, clock.GetUtcNow());
         foreach (var line in command.Entries)
         {
             var balanceAfter = accounts[line.AccountId].Apply(line.Direction, line.Amount);
-            transaction.AddEntry(line.AccountId, line.Direction, line.Amount, balanceAfter);
+            transaction.AddEntry(line.AccountId, line.Direction, line.Amount, balanceAfter, line.PaymentId);
         }
 
         db.Transactions.Add(transaction);

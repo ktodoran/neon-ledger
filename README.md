@@ -14,9 +14,9 @@ I spent four years building payment and digital banking systems in C#. None of t
 
 ## Status
 
-Built: the ledger core, payments with two lifecycles (instant, and ACH-style pending → settled → returned), an event feed, callers that authenticate with API keys, and a browser console that runs against a simulation or against the service itself. Each is complete for what it claims below.
+Built: the ledger core, payments with two lifecycles (instant, and ACH-style pending → settled → returned), settlement runs that settle what is due in batches, an event feed, callers that authenticate with API keys, and a browser console that runs against a simulation or against the service itself. Each is complete for what it claims below.
 
-It is not a payments product. Any caller with a key can reach every account, and nothing here talks to a bank or a payment network: settlement and returns happen when a caller says so (see [Known limits](#known-limits) and [Roadmap](#roadmap)). It has not run in production.
+It is not a payments product. Any caller with a key can reach every account, and nothing here talks to a bank or a payment network: a settlement run happens when something starts one, and a return when a caller says so (see [Known limits](#known-limits) and [Roadmap](#roadmap)). It has not run in production.
 
 ## The console
 
@@ -27,7 +27,7 @@ A browser console for the ledger, in [`console/`](console/): move money, retry a
 It opens on a simulation of the ledger written in JavaScript, in the browser, so there is nothing to install to look at it. The simulation is a second implementation of the rules, not the ledger. Two things keep that honest:
 
 - **It can be pointed at the real thing.** "Connect a real ledger" sends the same requests to a ledger running on your machine (see [Run it](#run-it)), and the tour and the three "try to break it" trials run against that, including a race between two real concurrent requests.
-- **It is checked against the real thing.** One script of 35 requests is run against the simulation and against the real API, and CI fails if they answer differently in any status code, refusal code, message, balance or event.
+- **It is checked against the real thing.** One script of 46 requests is run against the simulation and against the real API, and CI fails if they answer differently in any status code, refusal code, message, balance or event.
 
 To run the console yourself:
 
@@ -51,14 +51,15 @@ The important rules are enforced twice: in the application, where a violation be
 | A retry acts once | Idempotency key committed with the write | Primary key on the caller and the key | `IdempotencyTests`, `PaymentTests`, `AuthenticationTests` |
 | Nothing is read or written without a key, and nothing is written with a read-only one | One fallback policy over every endpoint | The key's hash is stored, never the key | `AuthenticationTests`, `KeyCommandTests` |
 | History is append-only | No update or delete paths exist | Triggers reject `UPDATE`, `DELETE`, `TRUNCATE` | `DatabaseRuleTests` |
-| A transaction is reversed at most once | Checked under a lock on the original | Unique index | `ReversalTests` |
+| A transaction is reversed at most once, and never one that moved a payment | Checked under a lock on the original | Unique index | `ReversalTests`, `SettlementTests` |
+| A payment settles once, however many runs see it | Payment rows locked by the run that takes them; other runs skip them | Trigger: a payment only moves forward | `SettlementConcurrencyTests` |
 | A payment only moves forward, and its facts never change | Status checked under a lock on the payment row | Trigger on every update; `CHECK`s tie each status to its evidence | `PaymentTests`, `PaymentConcurrencyTests`, `DatabaseRuleTests` |
 | Stored balances and holds match their sources | Changed in one database transaction with the entries or payment | | `IntegrityTests`, `HoldIntegrityTests` |
 | The event feed never skips an event | Ordered by database transaction id, and held back while an older transaction is open | Events written in the same transaction as the change | `EventFeedTests` |
 
 The concurrency tests were checked the hard way. Removing the lock ordering fails the opposing-transfers test; removing the account row lock fails the double-spend test; removing the payment row lock fails the settle-versus-cancel test; ignoring holds in the funds check fails the held-funds test; and dropping the transaction-id filter from the feed fails the out-of-order commit test.
 
-The authentication tests were checked the same way. Removing the default policy fails eight tests, ignoring revocation fails two, and letting a read-only key write fails one.
+So were the settlement tests: taking the row lock out of a run fails both overlap tests, and leaving a batch's holds in place fails five. The authentication tests were checked the same way. Removing the default policy fails eight tests, ignoring revocation fails two, and letting a read-only key write fails one.
 
 ## Run it
 
@@ -127,8 +128,8 @@ curl -s -X POST localhost:5080/v1/transactions \
   "postedAt": "2026-11-26T07:38:26.409989+00:00",
   "reversesTransactionId": null,
   "entries": [
-    {"id": 1, "accountId": "01a216ca-9807-…", "direction": "debit",  "amount": 25000, "balanceAfter": 25000},
-    {"id": 2, "accountId": "01a216ca-993e-…", "direction": "credit", "amount": 25000, "balanceAfter": 25000}
+    {"id": 1, "accountId": "01a216ca-9807-…", "direction": "debit",  "amount": 25000, "balanceAfter": 25000, "paymentId": null},
+    {"id": 2, "accountId": "01a216ca-993e-…", "direction": "credit", "amount": 25000, "balanceAfter": 25000, "paymentId": null}
   ]
 }
 ```
@@ -164,18 +165,28 @@ It is `pending`. No money has moved, but the customer can no longer spend it:
 {"balance": 25000, "held": 12000, "available": 13000}
 ```
 
-Settle it, and the hold becomes a posted transaction:
+Run settlement. Every pending payment whose effective date has come is settled, and the hold becomes a posted transaction:
 
 ```bash
-curl -s -X POST localhost:5080/v1/payments/<payment id>/settle \
-  -H "Authorization: Bearer $KEY" -H 'Idempotency-Key: bill-0001-settle'
+curl -s -X POST localhost:5080/v1/settlement-runs -H "Authorization: Bearer $KEY"
+```
+
+```json
+{
+  "asOf": "2026-11-28",
+  "paymentsSettled": 1,
+  "batches": [
+    {"transactionId": "01a2…", "destinationAccountId": "<settlement id>", "currency": "USD", "payments": 1, "amount": 12000}
+  ],
+  "failed": []
+}
 ```
 
 ```json
 {"balance": 13000, "held": 0, "available": 13000}
 ```
 
-If it comes back, return it with the reason. The settlement is reversed, not erased:
+If it comes back, return it with the reason. The return is a posting of its own; the settlement stays where it is:
 
 ```bash
 curl -s -X POST localhost:5080/v1/payments/<payment id>/return \
@@ -203,11 +214,11 @@ The rail decides when it is final:
 | Rail | On create | Afterwards |
 |---|---|---|
 | `instant` | The money moves at once. Status is `settled`. | Nothing. It is final: it cannot be canceled or returned. |
-| `ach` | Funds are held on the source. Status is `pending`. No money moves. | `settle` moves the money and lifts the hold. `cancel` lifts the hold. After settlement, `return` reverses it. |
+| `ach` | Funds are held on the source. Status is `pending`. No money moves. | A settlement run settles it once its effective date has come. `cancel` lifts the hold before that. After settlement, `return` sends it back. |
 
 ```
-            settle               return
- pending ───────────▶ settled ───────────▶ returned
+          settlement run           return
+ pending ───────────────▶ settled ───────────▶ returned
     │
     │ cancel
     ▼
@@ -215,6 +226,39 @@ The rail decides when it is final:
 ```
 
 An account has three numbers. `balance` is what has posted. `held` is the part of it promised to pending payments. `available` is the difference, and it is what every funds check uses, for postings and payments alike.
+
+### Effective dates and settlement runs
+
+An ACH payment carries an `effectiveDate`: the first day it may settle. It is today if the request leaves it out, and a date in the past is simply due. Dates are calendar dates in UTC.
+
+A **settlement run** settles every pending payment whose effective date has come. Start one from a scheduler or by hand:
+
+```bash
+dotnet run --project src/NeonLedger.Api -- settle                      # everything due today
+dotnet run --project src/NeonLedger.Api -- settle --as-of 2026-12-01   # everything due by then
+```
+
+or over HTTP, with `POST /v1/settlement-runs` and an optional `{"asOf": "2026-12-01"}`.
+
+Payments going to the same account settle together, in **one ledger transaction**: a debit for each payment and a single credit for their total. Each debit entry carries its `paymentId`, so a line in a batch still says whose it is.
+
+```
+Settlement of 3 payments
+  Jordan checking    debit   $120.00   Electric bill
+  Riley savings      debit    $40.00   Water bill
+  Jordan checking    debit    $30.00   Gas bill
+  ACH settlement     credit  $190.00
+```
+
+That is the point of batching. An account every payment goes to, such as a settlement account, is locked and written once per batch, not once per payment. A batch holds up to 99 payments, because a transaction holds at most 100 entries; more than that to one account become several batches.
+
+Each batch commits by itself. A run that stops partway leaves the batches it finished settled and the rest pending, and the next run picks them up. Runs can overlap: a run locks the payment rows it takes and skips rows another run, or a caller canceling by hand, already holds. If the ledger refuses a batch, the run reports it under `failed`, leaves those payments pending and held, and carries on with the other accounts.
+
+`POST /v1/payments/{id}/settle` still settles one payment at once, whatever its effective date.
+
+### Returns
+
+A return posts the opposite movement as a transaction of its own: a debit on the destination and a credit on the source. It does not reverse the settlement transaction, which may carry other payments. For the same reason a transaction that settled or returned a payment cannot be reversed with `POST /v1/transactions/{id}/reversal`; the ledger answers `transaction_belongs_to_payment`.
 
 A return is refused if the money is no longer in the destination account. The payment then stays `settled`, because that is the truth.
 
@@ -254,11 +298,12 @@ Everything under `/v1` needs an API key, and a `POST` needs one that may write. 
 | `POST /v1/transactions` | Post a transaction of two or more entries. Requires `Idempotency-Key`. |
 | `GET /v1/transactions/{id}` | A transaction and its entries. |
 | `POST /v1/transactions/{id}/reversal` | Post the mirror image of a transaction. Requires `Idempotency-Key`. |
-| `POST /v1/payments` | Create a payment: `rail` (`instant` or `ach`), `sourceAccountId`, `destinationAccountId`, `amount`, `description`. Requires `Idempotency-Key`. |
+| `POST /v1/payments` | Create a payment: `rail` (`instant` or `ach`), `sourceAccountId`, `destinationAccountId`, `amount`, `description`, and for `ach` an optional `effectiveDate`. Requires `Idempotency-Key`. |
 | `GET /v1/payments/{id}` | A payment, its status and the ledger transactions behind it. |
-| `POST /v1/payments/{id}/settle` | Settle a pending payment. Requires `Idempotency-Key`. |
+| `POST /v1/payments/{id}/settle` | Settle one pending payment now, whatever its effective date. Requires `Idempotency-Key`. |
+| `POST /v1/settlement-runs` | Settle every pending payment effective on or before `asOf` (today if left out), in one transaction per receiving account. No `Idempotency-Key`. |
 | `POST /v1/payments/{id}/cancel` | Cancel a pending payment. Requires `Idempotency-Key`. |
-| `POST /v1/payments/{id}/return` | Return a settled payment, with a `reason`. Requires `Idempotency-Key`. |
+| `POST /v1/payments/{id}/return` | Return a settled payment, with a `reason`, by posting the opposite movement. Requires `Idempotency-Key`. |
 | `GET /v1/events?after=&limit=` | The event feed, oldest first. Pass `nextCursor` back as `after`. |
 | `GET /v1/integrity` | Recompute every balance from the entries and every hold from the pending payments, and report any that disagree. |
 | `GET /health` | Whether the service can reach its database. |
@@ -282,7 +327,7 @@ A transaction can have more than two entries, so one payment can carry its fee:
 
 **Events.** `transaction.posted`, `payment.created`, `payment.settled`, `payment.canceled`, `payment.returned`. Each carries the transaction or payment in the same shape the API returns it.
 
-**Errors.** Every error is an RFC 9457 problem document. Refusals carry a `code`: `unauthenticated`, `forbidden`, `insufficient_funds`, `account_not_found`, `currency_mismatch`, `already_reversed`, `reversal_not_reversible`, `transaction_not_found`, `payment_not_found`, `invalid_payment_state`, `idempotency_key_required`, `idempotency_key_too_long`, `idempotency_key_reused`, `validation_failed`.
+**Errors.** Every error is an RFC 9457 problem document. Refusals carry a `code`: `unauthenticated`, `forbidden`, `insufficient_funds`, `account_not_found`, `currency_mismatch`, `already_reversed`, `reversal_not_reversible`, `transaction_belongs_to_payment`, `transaction_not_found`, `payment_not_found`, `invalid_payment_state`, `idempotency_key_required`, `idempotency_key_too_long`, `idempotency_key_reused`, `validation_failed`.
 
 ## Design decisions
 
@@ -299,6 +344,12 @@ A transaction can have more than two entries, so one payment can carry its fee:
 **A fast hash for keys, on purpose.** Passwords need a slow hash because people choose guessable ones. An API key here is 256 random bits, so there is nothing to guess, and SHA-256 keeps authentication to one indexed read and one hash per request. Every request does that read, with no cache, which is what makes revoking a key take effect at once.
 
 **A hold is a number on the account, not a transfer to a clearing account.** The other common design moves pending funds into a shared clearing account and out again at settlement. That keeps everything as ledger entries, but it posts money that has not moved, and it puts every pending payment in the system through one row. Here a pending payment raises `held` on its own source account. The posted balance stays what a statement would show, the funds check is `balance - held`, and payments from different customers never wait on each other until they settle.
+
+**A settlement run needs no idempotency key.** Every other write takes one, because sending it twice would act twice. A run does not: a payment is settled by whichever run locks its row first, and a second run finds it already settled. Sending the request twice settles nothing twice, so there is nothing for a key to protect.
+
+**A batch is one transaction, and each of its lines knows its payment.** Settling a hundred payments to one settlement account as a hundred transactions makes that account a queue a hundred long. Settling them as one transaction touches it once. The cost of one shared transaction is that its description can no longer say which payment a line is for, so entries carry a `paymentId`.
+
+**A return is not a reversal.** When every payment had its own settlement transaction, returning one could reverse that transaction. A batch cannot be reversed for one payment's sake, so a return posts its own two entries, and the generic reversal endpoint refuses transactions that belong to payments. A payment's money now has one way back, and it is the one that also moves the payment's status.
 
 **A payment never touches a balance.** It places or releases a hold and asks the ledger to post. The ledger stays the only code that changes balances, and a payment is a small state machine on top of it, with its transitions guarded by a lock on the payment row.
 
@@ -338,8 +389,9 @@ The server never migrates on start. Apply migrations with `dotnet run --project 
 - **Authentication without tenancy.** Any caller with a key can read every account, and any caller with a write key can post to any of them. There are two permission levels and nothing finer. Accounts are not owned by callers.
 - **Who did it is recorded once.** The caller behind a write is stored with its idempotency key, not on the transaction, the payment or the event.
 - **Keys do not expire, and failed attempts are not counted.** There is no rate limit or lockout in the service; that belongs in front of it. Every request reads its key from the database.
-- **Nothing settles by itself.** There are no effective dates, cutoffs, batches or files, and no connection to a bank or network. A caller decides when a payment settles or comes back. Return windows and return codes are not checked; the reason is stored as given.
-- **A busy account is a queue.** Every write that touches an account waits for the one before it. That is correct for a customer account and a real ceiling for an account every settlement touches, such as a single settlement account. The usual answers are to shard such accounts or to batch their entries; neither is built.
+- **A settlement run needs something to start it.** The service has no clock of its own: a scheduler has to run `settle` or call the endpoint. The calendar is UTC, with no business days, holidays or cutoff times, and a run for a future date settles early if asked to. There are no files and no connection to a bank or network. Return windows and return codes are not checked; the reason is stored as given.
+- **A refused batch waits for a person.** A run reports it and leaves its payments pending. Nothing retries the payments one at a time to find the one that cannot settle.
+- **A busy account is still a queue for everything but settlement.** Every write that touches an account waits for the one before it. Settlement runs batch their entries, so a settlement account is written once per batch. Deposits, instant payments and returns still write it once each, and a very busy one would need sharding, which is not built.
 - **A payment has one source, one destination and no fee.** A payment with a fee can be posted as a multi-entry transaction, but not yet as a payment with a lifecycle. There are no partial returns.
 - **One currency per transaction.** There is no foreign exchange. Currency codes are checked for shape, not against the ISO 4217 list.
 - **The event feed is pull-only**, and a long write transaction on the same PostgreSQL server delays it.
@@ -348,9 +400,9 @@ The server never migrates on start. Apply migrations with `dotnet run --project 
 
 ## Roadmap
 
-1. **Settlement that runs itself**: effective dates and a worker that settles what is due, in batches that touch the settlement account once.
-2. **Webhooks** delivered from the event feed, with retries.
-3. **Accounts owned by callers**, so a key reaches only its own.
+1. **Webhooks** delivered from the event feed, with retries.
+2. **Accounts owned by callers**, so a key reaches only its own.
+3. **A settlement calendar**: business days, holidays and cutoff times.
 
 ## License
 

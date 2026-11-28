@@ -6,8 +6,9 @@ public sealed class Entry
     {
     }
 
-    internal Entry(Guid transactionId, Guid accountId, Direction direction, long amount, long balanceAfter)
+    internal Entry(Guid transactionId, Guid accountId, Direction direction, long amount, long balanceAfter, Guid? paymentId)
     {
+        PaymentId = paymentId;
         TransactionId = transactionId;
         AccountId = accountId;
         Direction = direction;
@@ -29,4 +30,10 @@ public sealed class Entry
 
     /// <summary>The account's balance immediately after this entry.</summary>
     public long BalanceAfter { get; private set; }
+
+    /// <summary>
+    /// The payment this entry was posted for, when it was posted for exactly one. It is what
+    /// lets one settlement transaction carry many payments and each line still say whose it is.
+    /// </summary>
+    public Guid? PaymentId { get; private set; }
 }

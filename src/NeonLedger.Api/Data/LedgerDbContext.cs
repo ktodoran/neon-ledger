@@ -86,8 +86,16 @@ public sealed class LedgerDbContext(DbContextOptions<LedgerDbContext> options) :
                 .HasForeignKey(e => e.AccountId)
                 .OnDelete(DeleteBehavior.Restrict);
 
+            entry.HasOne<Payment>()
+                .WithMany()
+                .HasForeignKey(e => e.PaymentId)
+                .OnDelete(DeleteBehavior.Restrict);
+
             // Serves "entries for this account, newest first".
             entry.HasIndex(e => new { e.AccountId, e.Id }).IsDescending(false, true);
+
+            // Serves "the entries posted for this payment". Most entries are for none.
+            entry.HasIndex(e => e.PaymentId).HasFilter("payment_id IS NOT NULL");
         });
 
         modelBuilder.Entity<Payment>(payment =>
@@ -122,6 +130,16 @@ public sealed class LedgerDbContext(DbContextOptions<LedgerDbContext> options) :
 
             // Serves "what is this account holding funds for", which the integrity check asks.
             payment.HasIndex(p => new { p.SourceAccountId, p.Status });
+
+            // Kept by name: the index below starts with the same column but covers only
+            // pending payments, so it cannot stand in for this one.
+            payment.HasIndex(p => p.DestinationAccountId);
+
+            // Serves a settlement run: the pending payments going to one account, in the
+            // order it settles them. Settled payments leave the index.
+            payment.HasIndex(p => new { p.DestinationAccountId, p.EffectiveDate, p.CreatedAt, p.Id })
+                .HasFilter("status = 'pending'")
+                .HasDatabaseName("ix_payments_due");
         });
 
         modelBuilder.Entity<EventRecord>(record =>
