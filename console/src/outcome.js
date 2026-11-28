@@ -4,6 +4,7 @@
 // Tones follow the console's colors: "good" for something that happened,
 // "held" for money that is waiting, "warn" for a refusal or a return.
 
+import { formatDay, todayUtc } from './lib/dates.js';
 import { formatMoney } from './lib/money.js';
 
 const REASONS = { 200: 'OK', 201: 'Created' };
@@ -77,7 +78,11 @@ export function describePayment(payment, accounts) {
     case 'pending':
       return {
         tone: 'held',
-        message: `Payment created and pending. ${amount} is held on ${source} until it settles or is canceled.`,
+        message: `Payment created and pending. ${amount} is held on ${source} until it settles or is canceled. ${
+          payment.effectiveDate > todayUtc()
+            ? `A settlement run will take it on or after ${formatDay(payment.effectiveDate)}.`
+            : 'It is due: the next settlement run will take it.'
+        }`,
       };
     case 'settled':
       return payment.rail === 'instant'
@@ -97,7 +102,7 @@ export function describePayment(payment, accounts) {
     case 'returned':
       return {
         tone: 'warn',
-        message: `Returned as ${payment.returnReason}. The ledger posted the opposite entries and ${amount} is back on ${source}. The original stays in the journal.`,
+        message: `Returned as ${payment.returnReason}. The ledger posted the opposite movement and ${amount} is back on ${source}. The settlement stays in the journal.`,
       };
     default:
       return { tone: 'good', message: '' };
@@ -116,5 +121,36 @@ export function describeBooks(report) {
     label: 'Not consistent',
     tone: 'warn',
     message: `Debits minus credits is ${formatMoney(report.debitsMinusCredits)}. ${String(report.mismatches.length)} balance and ${String(report.holdMismatches.length)} hold mismatches in ${String(report.accountsChecked)} accounts.`,
+  };
+}
+
+/** What a settlement run did, from its response. */
+export function describeRun(run, accounts) {
+  const day = formatDay(run.asOf);
+  const refused = run.failed.map(
+    (failure) =>
+      `Payments to ${nameOf(accounts, failure.destinationAccountId)} were not settled (${failure.code}) and are still pending.`,
+  );
+  if (run.paymentsSettled === 0) {
+    return {
+      label: refused.length === 0 ? 'Nothing due' : 'Not settled',
+      tone: refused.length === 0 ? 'good' : 'warn',
+      message: [`No payment effective on or before ${day} was settled.`, ...refused].join(' '),
+    };
+  }
+  const payments =
+    run.paymentsSettled === 1 ? '1 payment' : `${String(run.paymentsSettled)} payments`;
+  const transactions =
+    run.batches.length === 1 ? 'one transaction' : `${String(run.batches.length)} transactions`;
+  const receivers = [
+    ...new Set(run.batches.map((batch) => nameOf(accounts, batch.destinationAccountId))),
+  ];
+  return {
+    label: `${payments} settled`,
+    tone: refused.length === 0 ? 'good' : 'warn',
+    message: [
+      `Everything effective on or before ${day} settled in ${transactions}: a debit for each payment and one credit to ${receivers.join(' and ')}.`,
+      ...refused,
+    ].join(' '),
   };
 }

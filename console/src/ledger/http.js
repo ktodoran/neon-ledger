@@ -91,6 +91,10 @@ export function createHttpLedger(
     cancelPayment: (id, key) =>
       send('POST', `/v1/payments/${encodeURIComponent(id)}/cancel`, { key }),
 
+    /** A settlement run takes no idempotency key: a payment settles once however many runs see it. */
+    runSettlement: (asOf = null) =>
+      send('POST', '/v1/settlement-runs', { body: asOf === null ? {} : { asOf } }),
+
     returnPayment: (id, reason, key) =>
       send('POST', `/v1/payments/${encodeURIComponent(id)}/return`, { body: { reason }, key }),
 

@@ -2,11 +2,17 @@
 //
 // It is how the simulation is held to the real thing: scripts/parity.js runs it
 // against both and compares what came back, step by step. It only touches
-// accounts it opens, so it is safe to run against a ledger that has other data.
+// accounts it opens. It does run settlement, which settles whatever is due in the
+// whole ledger; only the batches for its own accounts are recorded and compared.
 
 const amountOf = (dollars) => Math.round(dollars * 100);
 
-export async function runScript(ledger, { tag }) {
+const DAY = 24 * 60 * 60 * 1000;
+
+/** `today` is the ledger's date, "2026-11-28", so both runs of the script date things alike. */
+export async function runScript(ledger, { tag, today = new Date().toISOString().slice(0, 10) }) {
+  const day = (offset) =>
+    new Date(Date.parse(`${today}T00:00:00Z`) + offset * DAY).toISOString().slice(0, 10);
   const steps = [];
   const record = async (name, request) => {
     const result = await request;
@@ -183,7 +189,80 @@ export async function runScript(ledger, { tag }) {
     ledger.settlePayment('00000000-0000-7000-8000-000000000000', key('nothing')),
   );
 
+  // Effective dates and settlement runs.
   const mine = new Set([settlement, jordan, riley, euros]);
+  const run = async (name, asOf) => {
+    const result = await ledger.runSettlement(asOf);
+    const batches = result.body.batches.filter((batch) => mine.has(batch.destinationAccountId));
+    steps.push({
+      name,
+      status: result.status,
+      replayed: false,
+      body: {
+        asOf: result.body.asOf,
+        paymentsSettled: batches.reduce((sum, batch) => sum + batch.payments, 0),
+        batches,
+        failed: result.body.failed.filter((failure) => mine.has(failure.destinationAccountId)),
+      },
+    });
+  };
+  const ach = (from, to, dollars, description, effectiveDate) => ({
+    rail: 'ach',
+    sourceAccountId: from,
+    destinationAccountId: to,
+    amount: amountOf(dollars),
+    description,
+    ...(effectiveDate === undefined ? {} : { effectiveDate }),
+  });
+
+  await record(
+    'an instant payment with an effective date',
+    ledger.createPayment(
+      {
+        rail: 'instant',
+        sourceAccountId: jordan,
+        destinationAccountId: riley,
+        amount: amountOf(1),
+        description: 'Dated instant',
+        effectiveDate: day(1),
+      },
+      key('dated-instant'),
+    ),
+  );
+  const gas = (
+    await record(
+      'a payment due today',
+      ledger.createPayment(ach(jordan, settlement, 30, 'Gas bill'), key('gas')),
+    )
+  ).body;
+  await record(
+    'another to the same account, from someone else',
+    ledger.createPayment(ach(riley, settlement, 10, 'Phone bill', day(0)), key('phone')),
+  );
+  await record(
+    'a payment dated in the past',
+    ledger.createPayment(ach(jordan, settlement, 5, 'Overdue bill', day(-3)), key('overdue')),
+  );
+  await record(
+    'a payment to a different account',
+    ledger.createPayment(ach(jordan, riley, 5, 'Gift'), key('gift')),
+  );
+  await record(
+    'a payment dated ahead',
+    ledger.createPayment(ach(jordan, settlement, 50, 'Rent', day(10)), key('rent')),
+  );
+  await run('a settlement run', null);
+  await run('a second run straight after', null);
+  await run('a run for a later date', day(10));
+  await record(
+    'settle by hand a payment a run already settled',
+    ledger.settlePayment(gas.id, key('settle-gas')),
+  );
+  await record(
+    'return one payment out of a batch',
+    ledger.returnPayment(gas.id, 'R01', key('return-gas')),
+  );
+
   const accounts = (await ledger.listAccounts()).body.filter((account) => mine.has(account.id));
   const events = (await ledger.events(start)).body.items;
   const books = (await ledger.integrity()).body;

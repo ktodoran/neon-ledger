@@ -16,6 +16,8 @@ const MAX_KEY_LENGTH = 255;
 const MAX_NAME_LENGTH = 120;
 const MAX_DESCRIPTION_LENGTH = 255;
 const MAX_REASON_LENGTH = 64;
+// One less than a transaction's most entries: a batch needs one more than it has payments.
+const MAX_BATCH_SIZE = MAX_ENTRIES - 1;
 const AMOUNT_RULE = `An amount is a whole number of minor units between 1 and ${String(MAX_AMOUNT)}.`;
 
 const TITLES = { 400: 'Bad request', 404: 'Not found', 409: 'Conflict', 422: 'Request refused' };
@@ -27,8 +29,11 @@ const TYPES = {
 };
 
 const copy = (value) => structuredClone(value);
-const opposite = (direction) => (direction === 'debit' ? 'credit' : 'debit');
 const isId = (value) => typeof value === 'string' && value !== '';
+const isDate = (value) =>
+  typeof value === 'string' &&
+  /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+  !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
 const isAmount = (value) => Number.isInteger(value) && value >= 1 && value <= MAX_AMOUNT;
 
 function problem(status, code, detail) {
@@ -55,12 +60,13 @@ export function createSimulatedLedger({
   const accounts = new Map();
   const transactions = new Map();
   const payments = new Map();
-  const reversals = new Map();
   const idempotency = new Map();
   const events = [];
   let entrySequence = 0;
 
   const timestamp = () => now().toISOString();
+  // The ledger's calendar is UTC, like the real one's.
+  const today = () => timestamp().slice(0, 10);
   const viewOf = (account) => ({ ...account, available: account.balance - account.held });
 
   function emit(type, data) {
@@ -73,10 +79,11 @@ export function createSimulatedLedger({
   }
 
   /**
-   * Posts balanced lines, or refuses without changing anything. `release`
-   * lifts a hold in the same step, which is how a pending payment settles.
+   * Posts balanced lines, or refuses without changing anything. `releases`
+   * lifts holds in the same step, which is how pending payments settle. A line
+   * may name the payment it is posted for.
    */
-  function post(description, lines, { reverses = null, release = null } = {}) {
+  function post(description, lines, { releases = [] } = {}) {
     for (const line of lines) {
       if (!accounts.has(line.accountId)) {
         return problem(422, 'account_not_found', `Account ${line.accountId} does not exist.`);
@@ -101,10 +108,14 @@ export function createSimulatedLedger({
       const delta = line.direction === account.normalBalance ? line.amount : -line.amount;
       balances.set(account.id, before + delta);
     }
+    const released = new Map();
+    for (const release of releases) {
+      released.set(release.accountId, (released.get(release.accountId) ?? 0) + release.amount);
+    }
     // In id order, as the real ledger locks and checks them.
     for (const id of [...balances.keys()].sort()) {
       const account = accounts.get(id);
-      const held = account.held - (release?.accountId === id ? release.amount : 0);
+      const held = account.held - (released.get(id) ?? 0);
       if (balances.get(id) - held < 0 && !account.allowNegative) {
         return problem(
           422,
@@ -127,21 +138,22 @@ export function createSimulatedLedger({
         direction: line.direction,
         amount: line.amount,
         balanceAfter: before + delta,
+        paymentId: line.paymentId ?? null,
       };
     });
     for (const [id, balance] of running) accounts.get(id).balance = balance;
-    if (release !== null) accounts.get(release.accountId).held -= release.amount;
+    for (const [id, amount] of released) accounts.get(id).held -= amount;
 
     const transaction = {
       id: newId(),
       description,
       currency,
       postedAt: timestamp(),
-      reversesTransactionId: reverses,
+      // The console never reverses a transaction, so the simulation never has to.
+      reversesTransactionId: null,
       entries,
     };
     transactions.set(transaction.id, transaction);
-    if (reverses !== null) reversals.set(reverses, transaction.id);
     emit('transaction.posted', transaction);
     return { status: 201, body: transaction };
   }
@@ -218,6 +230,12 @@ export function createSimulatedLedger({
     return Object.keys(errors).length === 0 ? null : invalid(errors);
   }
 
+  /** Money leaving `from` and arriving at `to`, with both lines marked as this payment's. */
+  const movement = (from, to, amount, paymentId) => [
+    { accountId: from, direction: 'debit', amount, paymentId },
+    { accountId: to, direction: 'credit', amount, paymentId },
+  ];
+
   function savePayment(payment, type) {
     payment.updatedAt = timestamp();
     payments.set(payment.id, payment);
@@ -287,6 +305,7 @@ export function createSimulatedLedger({
     async createPayment(request, key) {
       const errors = {};
       const description = request?.description?.trim() ?? '';
+      const dated = request?.effectiveDate !== undefined && request.effectiveDate !== null;
       if (request?.rail !== 'instant' && request?.rail !== 'ach') {
         errors.rail = ['rail is required: instant or ach.'];
       }
@@ -308,12 +327,21 @@ export function createSimulatedLedger({
           `A description can be at most ${String(MAX_DESCRIPTION_LENGTH)} characters.`,
         ];
       }
+      // Any date is accepted for an ACH payment, a past one included: it is simply due.
+      if (request?.rail === 'instant' && dated) {
+        errors.effectiveDate = [
+          'An instant payment settles when it is created and has no effective date.',
+        ];
+      } else if (dated && !isDate(request.effectiveDate)) {
+        errors.effectiveDate = ['An effective date is a calendar date such as 2026-11-28.'];
+      }
       if (Object.keys(errors).length > 0) return invalid(errors);
 
       return once(key, 'create_payment', request, () => {
         const { rail, sourceAccountId, destinationAccountId, amount } = request;
+        const id = newId();
         const create = (currency) => ({
-          id: newId(),
+          id,
           rail,
           status: 'pending',
           sourceAccountId,
@@ -321,6 +349,7 @@ export function createSimulatedLedger({
           amount,
           currency,
           description,
+          effectiveDate: dated ? request.effectiveDate : today(),
           settlementTransactionId: null,
           returnTransactionId: null,
           returnReason: null,
@@ -329,10 +358,10 @@ export function createSimulatedLedger({
         });
 
         if (rail === 'instant') {
-          const posted = post(description, [
-            { accountId: sourceAccountId, direction: 'debit', amount },
-            { accountId: destinationAccountId, direction: 'credit', amount },
-          ]);
+          const posted = post(
+            description,
+            movement(sourceAccountId, destinationAccountId, amount, id),
+          );
           if (posted.status !== 201) return copy(posted);
           const payment = create(posted.body.currency);
           payment.status = 'settled';
@@ -376,24 +405,19 @@ export function createSimulatedLedger({
       });
     },
 
+    /** Settles one pending payment now, whatever its effective date. */
     async settlePayment(id, key) {
       return once(key, 'settle_payment', { id }, () =>
         transition(id, 'settled', notPending, (payment) => {
           const posted = post(
             payment.description,
-            [
-              {
-                accountId: payment.sourceAccountId,
-                direction: 'debit',
-                amount: payment.amount,
-              },
-              {
-                accountId: payment.destinationAccountId,
-                direction: 'credit',
-                amount: payment.amount,
-              },
-            ],
-            { release: { accountId: payment.sourceAccountId, amount: payment.amount } },
+            movement(
+              payment.sourceAccountId,
+              payment.destinationAccountId,
+              payment.amount,
+              payment.id,
+            ),
+            { releases: [{ accountId: payment.sourceAccountId, amount: payment.amount }] },
           );
           if (posted.status !== 201) return copy(posted);
           payment.status = 'settled';
@@ -401,6 +425,91 @@ export function createSimulatedLedger({
           return { status: 200, body: copy(savePayment(payment, 'payment.settled')) };
         }),
       );
+    },
+
+    /**
+     * Settles every pending payment effective on or before `asOf` (today if
+     * left out). Payments going to the same account settle in one transaction:
+     * a debit for each and a single credit for their total.
+     */
+    async runSettlement(asOf = null) {
+      const date = asOf ?? today();
+      const due = [...payments.values()]
+        .map((payment, order) => ({ payment, order }))
+        .filter(({ payment }) => payment.status === 'pending' && payment.effectiveDate <= date);
+      // Accounts in the order their first due payment was created, and each
+      // account's payments by effective date, then by when they were created.
+      const groups = new Map();
+      for (const item of due) {
+        const group = groups.get(item.payment.destinationAccountId) ?? [];
+        group.push(item);
+        groups.set(item.payment.destinationAccountId, group);
+      }
+
+      const batches = [];
+      const failed = [];
+      for (const [destinationAccountId, group] of groups) {
+        const ordered = group
+          .sort(
+            (a, b) =>
+              a.payment.effectiveDate.localeCompare(b.payment.effectiveDate) || a.order - b.order,
+          )
+          .map(({ payment }) => payment);
+        for (let start = 0; start < ordered.length; start += MAX_BATCH_SIZE) {
+          const batch = ordered.slice(start, start + MAX_BATCH_SIZE);
+          const amount = batch.reduce((sum, payment) => sum + payment.amount, 0);
+          const posted = post(
+            batch.length === 1
+              ? 'Settlement of 1 payment'
+              : `Settlement of ${String(batch.length)} payments`,
+            [
+              ...batch.map((payment) => ({
+                accountId: payment.sourceAccountId,
+                direction: 'debit',
+                amount: payment.amount,
+                paymentId: payment.id,
+              })),
+              { accountId: destinationAccountId, direction: 'credit', amount },
+            ],
+            {
+              releases: batch.map((payment) => ({
+                accountId: payment.sourceAccountId,
+                amount: payment.amount,
+              })),
+            },
+          );
+          if (posted.status !== 201) {
+            // The batch is left pending and held, and the rest of this account's wait with it.
+            failed.push({
+              destinationAccountId,
+              code: posted.body.code,
+              detail: posted.body.detail,
+            });
+            break;
+          }
+          for (const payment of batch) {
+            payment.status = 'settled';
+            payment.settlementTransactionId = posted.body.id;
+            savePayment(payment, 'payment.settled');
+          }
+          batches.push({
+            transactionId: posted.body.id,
+            destinationAccountId,
+            currency: posted.body.currency,
+            payments: batch.length,
+            amount,
+          });
+        }
+      }
+      return {
+        status: 200,
+        body: {
+          asOf: date,
+          paymentsSettled: batches.reduce((sum, batch) => sum + batch.payments, 0),
+          batches,
+          failed,
+        },
+      };
     },
 
     async cancelPayment(id, key) {
@@ -433,15 +542,16 @@ export function createSimulatedLedger({
                 ? null
                 : `it is ${payment.status}, not settled`,
           (payment) => {
-            const original = transactions.get(payment.settlementTransactionId);
+            // A transaction of its own, not a reversal of the settlement, which
+            // may have carried other payments too.
             const posted = post(
-              `Reversal of ${original.id}`,
-              original.entries.map((entry) => ({
-                accountId: entry.accountId,
-                direction: opposite(entry.direction),
-                amount: entry.amount,
-              })),
-              { reverses: original.id },
+              `Return of ${payment.description}`.slice(0, MAX_DESCRIPTION_LENGTH),
+              movement(
+                payment.destinationAccountId,
+                payment.sourceAccountId,
+                payment.amount,
+                payment.id,
+              ),
             );
             if (posted.status !== 201) return copy(posted);
             payment.status = 'returned';

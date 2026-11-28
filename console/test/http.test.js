@@ -69,6 +69,23 @@ describe('a ledger over HTTP', () => {
     });
   });
 
+  it('starts a settlement run with no idempotency key, and names a date only when given one', async () => {
+    const { fetch, calls } = fakeFetch({ body: { batches: [] } }, { body: { batches: [] } });
+    const ledger = createHttpLedger('http://localhost:5080', { fetch });
+
+    await ledger.runSettlement();
+    await ledger.runSettlement('2026-12-01');
+
+    expect(calls.map((call) => [call.url, call.body, call.headers])).toEqual([
+      ['http://localhost:5080/v1/settlement-runs', '{}', { 'Content-Type': 'application/json' }],
+      [
+        'http://localhost:5080/v1/settlement-runs',
+        '{"asOf":"2026-12-01"}',
+        { 'Content-Type': 'application/json' },
+      ],
+    ]);
+  });
+
   it('passes on a refusal for a key the ledger does not accept', async () => {
     const { fetch } = fakeFetch({ status: 401, body: { code: 'unauthenticated' } });
     const ledger = createHttpLedger('http://localhost:5080', { key: 'nl_abc_def', fetch });

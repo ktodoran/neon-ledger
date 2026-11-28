@@ -55,9 +55,9 @@ NEON_LEDGER_KEY=nl_... npm run parity                          # against http://
 NEON_LEDGER_KEY=nl_... npm run parity -- http://localhost:5081
 ```
 
-The key has to be one that may write.
+The key has to be one that may write. The script runs settlement, which settles whatever is due in that ledger, not only what the script created.
 
-It runs one script (`src/ledger/script.js`: 35 requests covering deposits, replays, key reuse, validation, overdrafts, holds, and every payment transition, allowed and refused) against the simulation and against the real API, replaces the things that differ by nature (ids, times, cursors), and reports every other difference. CI runs it on every push.
+It runs one script (`src/ledger/script.js`: 46 requests covering deposits, replays, key reuse, validation, overdrafts, holds, effective dates, settlement runs and their batches, and every payment transition, allowed and refused) against the simulation and against the real API, replaces the things that differ by nature (ids, times, cursors), and reports every other difference. CI runs it on every push.
 
 Three things the simulation still cannot show, and the console says so where it matters:
 
@@ -100,5 +100,6 @@ npm run parity       # needs a running ledger
 - Connected, the console reads the whole event feed and every account. That suits a ledger on your machine, not a busy one.
 - Amounts in the forms are US dollars, and the accounts the console opens are USD.
 - A returned payment is always returned as `R01`.
+- Dates are UTC calendar dates, as in the ledger. Late in the day in the Americas, "today" is already tomorrow there.
 - The journal shows the latest 40 transactions and the feed the latest 60 events.
 - Checked in Chrome only.

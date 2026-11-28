@@ -7,7 +7,18 @@ const SHOWN = 40;
 
 export const timeOf = (iso) => new Date(iso).toLocaleTimeString('en-US', { hour12: false });
 
-export function Journal({ accounts, transactions }) {
+/**
+ * Whether a transaction carries more than one payment's money, as a settlement
+ * batch does. Its lines then need to say whose each one is.
+ */
+function isBatch(transaction) {
+  const named = transaction.entries.filter((entry) => entry.paymentId);
+  return named.length > 0 && named.length < transaction.entries.length;
+}
+
+export function Journal({ accounts, transactions, payments }) {
+  const descriptionOf = (paymentId) =>
+    payments.find((payment) => payment.id === paymentId)?.description;
   const shown = transactions.slice(0, SHOWN);
   return (
     <Panel title="Journal" note="Newest first · never edited, only added to" className="journal">
@@ -44,9 +55,13 @@ export function Journal({ accounts, transactions }) {
                 <tbody>
                   {transaction.entries.map((entry) => {
                     const amount = formatMoney(entry.amount, transaction.currency);
+                    const whose = isBatch(transaction) && descriptionOf(entry.paymentId);
                     return (
                       <tr key={entry.id}>
-                        <th scope="row">{nameOf(accounts, entry.accountId)}</th>
+                        <th scope="row">
+                          {nameOf(accounts, entry.accountId)}
+                          {whose && <span className="entry-for">{whose}</span>}
+                        </th>
                         <td className="num amount">{entry.direction === 'debit' ? amount : '—'}</td>
                         <td className="num amount">
                           {entry.direction === 'credit' ? amount : '—'}

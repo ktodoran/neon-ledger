@@ -164,7 +164,7 @@ export function App({ store, ledgerAddress = null }) {
           />
         </div>
         <div className="col col-record">
-          <Journal accounts={accounts} transactions={transactions} />
+          <Journal accounts={accounts} transactions={transactions} payments={payments} />
           <EventFeed events={snapshot.events} transactions={transactions} />
         </div>
       </main>

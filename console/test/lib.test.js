@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readFeed, titleOf } from '../src/ledger/view.js';
+import { formatDay, todayUtc } from '../src/lib/dates.js';
 import { formatMoney, parseMoney } from '../src/lib/money.js';
 import { deposit, openBooks } from './helpers.js';
 
@@ -21,6 +22,18 @@ describe('money', () => {
 
   it.each(['', '0', '-5', '1.234', 'ten', '1e3', '.5.', '$'])('refuses %j', (text) => {
     expect(parseMoney(text)).toBeNull();
+  });
+});
+
+describe('dates', () => {
+  it('takes today from UTC, whatever the local time zone', () => {
+    expect(todayUtc(new Date('2026-11-28T23:59:59Z'))).toBe('2026-11-28');
+    expect(todayUtc(new Date('2026-11-29T00:00:00Z'))).toBe('2026-11-29');
+  });
+
+  it('shows a date as the day it names', () => {
+    expect(formatDay('2026-11-28')).toBe('Nov 28');
+    expect(formatDay('2026-01-01')).toBe('Jan 1');
   });
 });
 
@@ -46,7 +59,7 @@ describe('reading the feed', () => {
     expect(payments).toHaveLength(1);
     expect(payments[0].status).toBe('returned');
     expect(transactions.map((transaction) => titleOf(transaction, transactions))).toEqual([
-      'Reversal: Electric bill',
+      'Return of Electric bill',
       'Electric bill',
       'Deposit',
     ]);

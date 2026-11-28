@@ -51,7 +51,30 @@ describe('the parity script, against the simulation', () => {
       [409, 'invalid_payment_state', false],
       [422, 'insufficient_funds', false],
       [404, 'payment_not_found', false],
+      [400, 'validation_failed', false],
+      [201, 'pending', false],
+      [201, 'pending', false],
+      [201, 'pending', false],
+      [201, 'pending', false],
+      [201, 'pending', false],
+      [200, 'ok', false],
+      [200, 'ok', false],
+      [200, 'ok', false],
+      [409, 'invalid_payment_state', false],
+      [200, 'returned', false],
     ]);
+  });
+
+  it('settles in batches: three payments to one account in one transaction, then the rest', async () => {
+    const { steps } = await runScript(createSimulatedLedger(), { tag: 'test' });
+    const run = (name) => steps.find((step) => step.name === name).body;
+
+    expect(run('a settlement run').batches.map((batch) => [batch.payments, batch.amount])).toEqual([
+      [3, 4500],
+      [1, 500],
+    ]);
+    expect(run('a second run straight after').paymentsSettled).toBe(0);
+    expect(run('a run for a later date').batches.map((batch) => batch.amount)).toEqual([5000]);
   });
 
   it('leaves the books consistent, with the balances the script should end on', async () => {
@@ -60,7 +83,7 @@ describe('the parity script, against the simulation', () => {
     expect(books).toMatchObject({ consistent: true, debitsMinusCredits: 0 });
     expect(
       Object.fromEntries(accounts.map((account) => [account.name, account.available])),
-    ).toEqual({ Settlement: 25000, Jordan: 21000, Riley: 4000, Euros: 0 });
-    expect(events).toHaveLength(11);
+    ).toEqual({ Settlement: 18500, Jordan: 15000, Riley: 3500, Euros: 0 });
+    expect(events).toHaveLength(26);
   });
 });

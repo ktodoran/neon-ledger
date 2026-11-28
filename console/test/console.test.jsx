@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
 import { App } from '../src/App.jsx';
@@ -44,13 +44,16 @@ describe('the tour', () => {
     expect(said()).toContain('422 insufficient_funds');
     await press('Next: settle it');
 
-    await press('Settle it');
-    expect(said()).toContain('Balance $130.00, held $0.00');
+    await press('Run settlement');
+    expect(said()).toContain('1 payment settled');
+    expect(said()).toContain('balance $130.00, held $0.00');
     expect(within(tour).getByText(/^Where to look/).textContent).not.toContain('reversal');
     await press('Return it');
     expect(said()).toContain('Returned · R01');
     expect(said()).toContain('Balance is back to $250.00');
-    expect(within(panel('Journal')).getByText('Reversal: Electric bill')).toBeTruthy();
+    expect(within(panel('Journal')).getByText('Return of Electric bill')).toBeTruthy();
+    // The settlement was one transaction for one payment, and its line says whose.
+    expect(within(panel('Journal')).getByText('Settlement of 1 payment')).toBeTruthy();
     await press('Next: check the books');
 
     await press('Check the books');
@@ -80,10 +83,12 @@ describe('the tour', () => {
     // The visitor cancels the tour's payment behind its back.
     await user.click(screen.getByRole('button', { name: 'Cancel Electric bill' }));
 
-    await press('Settle it');
+    await press('Run settlement');
+    expect(within(tour).getByRole('status').textContent).toContain('0 payments settled');
+    await press('Return it');
 
     expect(within(tour).getByRole('status').textContent).toContain('409 invalid_payment_state');
-    expect(within(tour).getByRole('status').textContent).toContain('it is canceled, not pending');
+    expect(within(tour).getByRole('status').textContent).toContain('it is canceled, not settled');
   });
 });
 
@@ -165,6 +170,56 @@ describe('moving money', () => {
     expect(within(payments).getByText('Canceled')).toBeTruthy();
     expect(outcomeIn(payments).textContent).toContain('Nothing was posted');
     expect(within(payments).getByText('Final')).toBeTruthy();
+  });
+});
+
+describe('settlement', () => {
+  it('leaves a payment dated ahead until a run reaches its date', async () => {
+    const { user } = await open();
+    const composer = panel('Move money');
+    const payments = panel('Payments');
+    const day = (offset) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
+
+    await user.click(within(composer).getByRole('radio', { name: 'Payment' }));
+    fireEvent.change(within(composer).getByLabelText('Effective date (UTC)'), {
+      target: { value: day(3) },
+    });
+    await user.click(within(composer).getByRole('button', { name: 'Create payment' }));
+    expect(outcomeIn(composer).textContent).toContain('A settlement run will take it on or after');
+    expect(within(payments).getByText(/^Due [A-Z][a-z]{2} \d+$/)).toBeTruthy();
+
+    await user.click(within(payments).getByRole('button', { name: 'Run settlement' }));
+    expect(outcomeIn(payments).textContent).toContain('Nothing due');
+    expect(within(payments).getByText('Pending')).toBeTruthy();
+
+    fireEvent.change(within(payments).getByLabelText('Effective on or before (UTC)'), {
+      target: { value: day(3) },
+    });
+    await user.click(within(payments).getByRole('button', { name: 'Run settlement' }));
+    expect(outcomeIn(payments).textContent).toContain('1 payment settled');
+    expect(within(payments).getByText('Settled')).toBeTruthy();
+    expect(within(account('Riley savings')).getAllByText('$1,590.00')).toHaveLength(2);
+  });
+
+  it('settles payments to one account together, and the journal says whose each line is', async () => {
+    const { user } = await open();
+    const composer = panel('Move money');
+    const payments = panel('Payments');
+
+    await user.click(within(composer).getByRole('radio', { name: 'Payment' }));
+    await user.click(within(composer).getByRole('button', { name: 'Create payment' }));
+    const memo = within(composer).getByLabelText('Memo');
+    await user.clear(memo);
+    await user.type(memo, 'Water bill');
+    await user.click(within(composer).getByRole('button', { name: 'Create payment' }));
+    await user.click(within(payments).getByRole('button', { name: 'Run settlement' }));
+
+    expect(outcomeIn(payments).textContent).toContain('2 payments settled');
+    expect(outcomeIn(payments).textContent).toContain('one transaction');
+    const batch = within(panel('Journal')).getByText('Settlement of 2 payments').closest('li');
+    expect(within(batch).getByText('Electric bill')).toBeTruthy();
+    expect(within(batch).getByText('Water bill')).toBeTruthy();
+    expect(within(batch).getAllByRole('row')).toHaveLength(4);
   });
 });
 

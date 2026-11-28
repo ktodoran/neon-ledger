@@ -926,6 +926,55 @@ thead th {
   font-size: 13px;
 }
 
+.settlement-run {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--raised);
+}
+
+.settlement-run p {
+  color: var(--muted);
+  font-size: 13px;
+  max-width: 62ch;
+}
+
+.settlement-run-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.settlement-run .field {
+  flex: 0 1 220px;
+}
+
+input[type='date'] {
+  font-family: var(--mono);
+  font-size: 13px;
+  color-scheme: dark;
+}
+
+.due {
+  display: block;
+  margin-top: 4px;
+  padding-left: 2px;
+  color: var(--cyan);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.entry-for {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
 /* ---------- try to break it ---------- */
 
 .trials {
@@ -1187,11 +1236,6 @@ thead th {
     grid-column: 1 / -1;
   }
 
-  .payments-table td[data-label='Rail'] {
-    color: var(--muted);
-  }
-
-  .payments-table td[data-label='Rail'],
   .payments-table td[data-label='Status'] {
     text-align: left;
   }

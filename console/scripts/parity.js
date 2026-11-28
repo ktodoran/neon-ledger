@@ -93,8 +93,9 @@ if ((await real.listAccounts()).status !== 200) {
 
 // A new tag each run, so the real ledger has never seen these idempotency keys.
 const tag = `parity-${Date.now().toString(36)}`;
-const fromSimulation = normalize(await runScript(createSimulatedLedger(), { tag }));
-const fromLedger = normalize(await runScript(real, { tag }));
+const today = new Date().toISOString().slice(0, 10);
+const fromSimulation = normalize(await runScript(createSimulatedLedger(), { tag, today }));
+const fromLedger = normalize(await runScript(real, { tag, today }));
 
 // Steps are compared by name, so a difference reads as a sentence.
 const byName = (run) => ({

@@ -1,5 +1,6 @@
 import { useId, useState } from 'react';
 import { move, pay } from '../actions.js';
+import { todayUtc } from '../lib/dates.js';
 import { newKey } from '../lib/keys.js';
 import { formatMoney, parseMoney } from '../lib/money.js';
 import { describePayment, nameOf, outcomeOf, succeeded } from '../outcome.js';
@@ -23,7 +24,7 @@ const KINDS = {
     label: 'Payment',
     memo: 'Electric bill',
     send: 'Create payment',
-    hint: 'A payment has a lifecycle. On ACH the money is held until it settles.',
+    hint: 'A payment has a lifecycle. On ACH the money is held until a settlement run reaches its effective date.',
   },
 };
 
@@ -94,13 +95,14 @@ function AccountSelect({ label, value, accounts, onChange }) {
 }
 
 export function Composer({ store, accounts, busy, act }) {
-  const ids = { amount: useId(), memo: useId(), key: useId() };
+  const ids = { amount: useId(), memo: useId(), key: useId(), date: useId() };
   const [form, setForm] = useState({
     kind: 'deposit',
     from: null,
     to: null,
     amount: '250.00',
     rail: 'ach',
+    effectiveDate: todayUtc(),
     memo: KINDS.deposit.memo,
     key: newKey('deposit'),
   });
@@ -167,7 +169,14 @@ export function Composer({ store, accounts, busy, act }) {
       setError('Choose two different accounts.');
       return;
     }
-    const details = { from, to, amount, memo: form.memo, rail: form.rail };
+    const details = {
+      from,
+      to,
+      amount,
+      memo: form.memo,
+      rail: form.rail,
+      effectiveDate: form.effectiveDate,
+    };
     const request = (key) => (form.kind === 'payment' ? pay(details, key) : move(details, key));
     setSent({ request, key: form.key });
     await send(request, form.key);
@@ -246,6 +255,17 @@ export function Composer({ store, accounts, busy, act }) {
               value={form.rail}
               onChange={(rail) => change({ rail })}
             />
+          )}
+          {form.kind === 'payment' && form.rail === 'ach' && (
+            <div className="field">
+              <label htmlFor={ids.date}>Effective date (UTC)</label>
+              <input
+                id={ids.date}
+                type="date"
+                value={form.effectiveDate}
+                onChange={(event) => change({ effectiveDate: event.target.value })}
+              />
+            </div>
           )}
           <div className="field">
             <label htmlFor={ids.key}>Idempotency key</label>

@@ -1,8 +1,9 @@
-import { useState } from 'react';
-import { cancel, giveBack, settle } from '../actions.js';
+import { useId, useState } from 'react';
+import { cancel, giveBack, runSettlement, settle } from '../actions.js';
+import { formatDay, todayUtc } from '../lib/dates.js';
 import { newKey } from '../lib/keys.js';
 import { formatMoney } from '../lib/money.js';
-import { describePayment, nameOf, outcomeOf, succeeded } from '../outcome.js';
+import { describePayment, describeRun, nameOf, outcomeOf, succeeded } from '../outcome.js';
 import { Outcome } from './Outcome.jsx';
 import { Panel } from './Panel.jsx';
 
@@ -27,8 +28,26 @@ export function StatusChip({ payment }) {
   );
 }
 
+/** For a pending payment, when a settlement run will take it. */
+function Due({ payment }) {
+  if (payment.status !== 'pending') return null;
+  return (
+    <span className="due">
+      {payment.effectiveDate > todayUtc() ? `Due ${formatDay(payment.effectiveDate)}` : 'Due now'}
+    </span>
+  );
+}
+
 export function Payments({ store, accounts, payments, busy, act }) {
+  const asOfId = useId();
   const [outcome, setOutcome] = useState(null);
+  const [asOf, setAsOf] = useState(todayUtc());
+
+  async function settleDue() {
+    const result = await act(() => store.run(runSettlement(asOf === '' ? todayUtc() : asOf)));
+    const after = store.getSnapshot().accounts;
+    setOutcome(succeeded(result) ? describeRun(result.body, after) : outcomeOf(result, after, ''));
+  }
 
   async function send(request) {
     const result = await act(() => store.run(request));
@@ -46,7 +65,7 @@ export function Payments({ store, accounts, payments, busy, act }) {
             type="button"
             className="btn btn-outline btn-small"
             disabled={busy}
-            aria-label={`Settle ${about}`}
+            aria-label={`Settle now: ${about}`}
             onClick={() => send(settle(payment.id, newKey('settle')))}
           >
             Settle
@@ -85,6 +104,32 @@ export function Payments({ store, accounts, payments, busy, act }) {
       note="A payment only moves forward: pending, then settled or canceled. A settled ACH payment can come back."
       className="payments"
     >
+      <form
+        className="settlement-run"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void settleDue();
+        }}
+      >
+        <p>
+          A settlement run settles every pending payment whose effective date has come, in one
+          transaction per receiving account.
+        </p>
+        <div className="settlement-run-controls">
+          <div className="field">
+            <label htmlFor={asOfId}>Effective on or before (UTC)</label>
+            <input
+              id={asOfId}
+              type="date"
+              value={asOf}
+              onChange={(event) => setAsOf(event.target.value)}
+            />
+          </div>
+          <button type="submit" className="btn btn-outline" disabled={busy}>
+            Run settlement
+          </button>
+        </div>
+      </form>
       {payments.length === 0 ? (
         <p className="empty">No payments yet. Create one above, or take the tour.</p>
       ) : (
@@ -93,7 +138,6 @@ export function Payments({ store, accounts, payments, busy, act }) {
             <thead>
               <tr>
                 <th scope="col">Payment</th>
-                <th scope="col">Rail</th>
                 <th scope="col" className="num">
                   Amount
                 </th>
@@ -107,16 +151,17 @@ export function Payments({ store, accounts, payments, busy, act }) {
                   <th scope="row">
                     <span className="payment-name">{payment.description}</span>
                     <span className="payment-route">
+                      {payment.rail === 'ach' ? 'ACH' : 'Instant'} ·{' '}
                       {nameOf(accounts, payment.sourceAccountId)} to{' '}
                       {nameOf(accounts, payment.destinationAccountId)}
                     </span>
                   </th>
-                  <td data-label="Rail">{payment.rail === 'ach' ? 'ACH' : 'Instant'}</td>
                   <td data-label="Amount" className="num amount">
                     {formatMoney(payment.amount, payment.currency)}
                   </td>
                   <td data-label="Status">
                     <StatusChip payment={payment} />
+                    <Due payment={payment} />
                   </td>
                   <td data-label="Next">
                     <div className="row row-tight">{actionsFor(payment)}</div>

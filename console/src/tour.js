@@ -5,7 +5,8 @@
 // accounts afterwards. If the ledger answers differently than the step
 // expects, the tour shows that answer instead.
 
-import { giveBack, move, pay, settle } from './actions.js';
+import { giveBack, move, pay, runSettlement } from './actions.js';
+import { todayUtc } from './lib/dates.js';
 import { newKey } from './lib/keys.js';
 import { formatMoney } from './lib/money.js';
 import { describeBooks, outcomeOf, succeeded } from './outcome.js';
@@ -71,7 +72,7 @@ export const TOUR = [
   },
   {
     title: 'Money on hold',
-    body: `An ACH payment does not move money when it is created. ${usd(BILL)} is set aside on Jordan checking until the payment settles or is canceled.`,
+    body: `An ACH payment does not move money when it is created. ${usd(BILL)} is set aside on Jordan checking until a settlement run reaches the payment's effective date, or it is canceled.`,
     look: 'Jordan checking: the balance is unchanged, and less of it is available.',
     next: 'Next: spend it twice',
     actions: [
@@ -142,21 +143,26 @@ export const TOUR = [
   },
   {
     title: 'Settle, then it comes back',
-    body: 'Settling turns the hold into a real transaction. If the payment is returned, the ledger posts the opposite entries. The original is never edited or deleted.',
-    look: 'The journal: the settlement, then a reversal above it.',
+    body: 'A settlement run settles every payment whose date has come, in one transaction per receiving account however many payments that is. If one is returned, the ledger posts the opposite movement. Nothing is edited or deleted.',
+    look: 'The journal: the settlement, then the return above it.',
     next: 'Next: check the books',
     actions: [
       {
-        label: 'Settle it',
+        label: 'Run settlement',
         look: 'Jordan checking: the money has left and nothing is held. The settlement is at the top of the journal.',
-        async run({ store, cast, memory }) {
-          const result = await store.run(settle(memory.paymentId, newKey('settle')));
+        async run({ store, cast }) {
+          const result = await store.run(runSettlement(todayUtc()));
           const { accounts, jordan } = jordanAfter(store, cast);
-          return outcomeOf(
-            result,
-            accounts,
-            `Settled. Balance ${usd(jordan.balance)}, held ${usd(jordan.held)}. The hold became a transaction.`,
-          );
+          if (!succeeded(result)) return outcomeOf(result, accounts, '');
+          const { paymentsSettled, batches } = result.body;
+          return {
+            label:
+              paymentsSettled === 1
+                ? '1 payment settled'
+                : `${String(paymentsSettled)} payments settled`,
+            tone: 'good',
+            message: `The run posted ${batches.length === 1 ? 'one transaction' : `${String(batches.length)} transactions`}. Jordan checking: balance ${usd(jordan.balance)}, held ${usd(jordan.held)}.`,
+          };
         },
       },
       {
@@ -170,7 +176,7 @@ export const TOUR = [
           return {
             label: `Returned · ${RETURN_REASON}`,
             tone: 'warn',
-            message: `The ledger posted the opposite entries. Balance is back to ${usd(jordan.balance)}, and the journal shows both movements.`,
+            message: `The ledger posted the opposite movement. Balance is back to ${usd(jordan.balance)}, and the journal shows both.`,
           };
         },
       },
