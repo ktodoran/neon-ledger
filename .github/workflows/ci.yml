@@ -64,6 +64,11 @@ jobs:
           key=$(dotnet run --project src/NeonLedger.Api -- keys create parity --quiet | tail -n 1)
           echo "::add-mask::$key"
           echo "NEON_LEDGER_KEY=$key" >> "$GITHUB_ENV"
+      - name: Subscribe the example webhook receiver and start it
+        run: |
+          secret=$(dotnet run --project src/NeonLedger.Api -- webhooks add http://localhost:4000/hooks --quiet | tail -n 1)
+          echo "::add-mask::$secret"
+          WEBHOOK_SECRET=$secret node examples/webhook-receiver/receiver.mjs 4000 > receiver.log 2>&1 &
       - name: Start the ledger
         run: |
           dotnet run --project src/NeonLedger.Api > ledger.log 2>&1 &
@@ -77,3 +82,13 @@ jobs:
         working-directory: console
       - run: npm run parity
         working-directory: console
+      - name: Deliver the events the script caused, and check the receiver verified every one
+        run: |
+          dotnet run --project src/NeonLedger.Api --no-build -- webhooks deliver --once
+          cat receiver.log
+          events=$(curl --silent --fail -H "Authorization: Bearer $NEON_LEDGER_KEY" 'http://localhost:5080/v1/events?limit=500' | jq '.items | length')
+          verified=$(grep -c '^verified' receiver.log || true)
+          echo "The feed holds $events events. The receiver verified $verified."
+          test "$events" -gt 0
+          test "$verified" -eq "$events"
+          ! grep -q -E '^(refused|repeat)' receiver.log

@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using NeonLedger.Access;
@@ -80,6 +81,21 @@ public sealed class LedgerApp(PostgresServer server) : IAsyncLifetime
         }
     }
 
+    /// <summary>
+    /// The same application on the same database with some of its services replaced, for a
+    /// test that needs a clock it can move or a receiver it controls. The caller disposes it.
+    /// </summary>
+    public WebApplicationFactory<Program> With(Action<IServiceCollection> services, params (string Key, string Value)[] settings) =>
+        _factory!.WithWebHostBuilder(builder =>
+        {
+            foreach (var (key, value) in settings)
+            {
+                builder.UseSetting(key, value);
+            }
+
+            builder.ConfigureTestServices(services);
+        });
+
     /// <summary>A service scope from the running application, for tests below the HTTP layer.</summary>
     public AsyncServiceScope CreateScope() => _factory!.Services.CreateAsyncScope();
 
@@ -118,6 +134,20 @@ public sealed class LedgerApp(PostgresServer server) : IAsyncLifetime
         var response = await PostAsync(NewKey(), "Opening deposit", Debit(funding, balance), Credit(account, balance));
         response.EnsureSuccessStatusCode();
         return await GetAccountAsync(account.Id);
+    }
+
+    /// <summary>
+    /// A funded payer and a payee, returned once the feed shows the opening deposit. A webhook
+    /// subscription made after this starts after the deposit and is not sent it.
+    /// </summary>
+    public async Task<(AccountResponse Payer, AccountResponse Payee)> CreatePairBehindFeedAsync(long balance = 1_000_000)
+    {
+        var payer = await CreateFundedAccountAsync("Payer", balance);
+        var payee = await CreateAccountAsync("Payee");
+        await ReadEventsUntilAsync(all => all.Any(e =>
+            e.Type == "transaction.posted"
+            && e.Data.GetProperty("entries").EnumerateArray().Any(entry => entry.GetProperty("accountId").GetGuid() == payer.Id)));
+        return (payer, payee);
     }
 
     public async Task<AccountResponse> GetAccountAsync(Guid id) =>

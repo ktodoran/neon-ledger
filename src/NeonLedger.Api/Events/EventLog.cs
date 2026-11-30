@@ -41,6 +41,31 @@ public sealed class EventLog(LedgerDbContext db, TimeProvider clock, IOptions<Js
             JsonSerializer.Serialize(data, _json),
             Timestamps.ToStoredPrecision(clock.GetUtcNow())));
 
+    /// <summary>
+    /// A cursor for "from now on": everything already readable is behind it, and nothing
+    /// written after this call is. Events in transactions still open fall after it too,
+    /// so a reader that starts here may see a few that began just before, and misses none.
+    /// </summary>
+    public async Task<EventCursor> EndAsync(CancellationToken cancellationToken)
+    {
+        var horizon = await db.Database
+            .SqlQuery<long>($"SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint AS \"Value\"")
+            .SingleAsync(cancellationToken);
+        return new EventCursor(horizon - 1, long.MaxValue);
+    }
+
+    /// <summary>How many readable events come after <paramref name="after"/>.</summary>
+    public Task<int> CountAfterAsync(EventCursor after, CancellationToken cancellationToken) =>
+        db.Database
+            .SqlQuery<int>(
+                $"""
+                SELECT count(*)::int AS "Value"
+                FROM events
+                WHERE (txid, id) > ({after.Txid}, {after.Id})
+                  AND txid < pg_snapshot_xmin(pg_current_snapshot())::text::bigint
+                """)
+            .SingleAsync(cancellationToken);
+
     public Task<List<StoredEvent>> ReadAsync(EventCursor after, int limit, CancellationToken cancellationToken) =>
         db.Database
             .SqlQuery<StoredEvent>(

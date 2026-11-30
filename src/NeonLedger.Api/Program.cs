@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
@@ -9,6 +10,7 @@ using NeonLedger.Events;
 using NeonLedger.Idempotency;
 using NeonLedger.Ledger;
 using NeonLedger.Payments;
+using NeonLedger.Webhooks;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -23,6 +25,30 @@ builder.Services.AddScoped<LedgerService>();
 builder.Services.AddScoped<EventLog>();
 builder.Services.AddScoped<PaymentService>();
 builder.Services.AddScoped<SettlementRunner>();
+
+// Webhooks are delivered by the `webhooks deliver` command, not by this process.
+builder.Services.AddOptions<WebhookOptions>()
+    .Bind(builder.Configuration.GetSection("Webhooks"))
+    .Validate(
+        options => options.PollInterval > TimeSpan.Zero && options.Timeout > TimeSpan.Zero && options.PauseAfterFailures >= 1 && options.MaxEventsPerTurn >= 1,
+        "Webhooks: PollInterval and Timeout must be more than zero, and PauseAfterFailures and MaxEventsPerTurn at least 1.")
+    .Validate(
+        options => options.Lease >= options.Timeout * 2,
+        "Webhooks: Lease must be at least twice Timeout, or a worker waiting on a slow receiver loses its subscription to another worker.");
+builder.Services.AddScoped<WebhookRegistry>();
+builder.Services.AddScoped<WebhookDispatcher>();
+builder.Services.AddSingleton<WebhookWorker>();
+builder.Services.AddHttpClient(WebhookDispatcher.HttpClientName)
+    .ConfigureHttpClient(client =>
+    {
+        // The dispatcher enforces its own time limit per request.
+        client.Timeout = Timeout.InfiniteTimeSpan;
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("NeonLedger-Webhooks/1");
+    })
+
+    // A redirect is not followed: the subscription names the address, and a receiver that
+    // answers 3xx has not accepted the event.
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
 builder.Services.AddScoped<IdempotentExecutor>();
 builder.Services.AddScoped<IntegrityCheck>();
 builder.Services.AddScoped<KeyIssuer>();
@@ -59,15 +85,37 @@ if (command)
     // for the history table as an error before creating it; a migration that really fails throws.
     builder.Logging.SetMinimumLevel(LogLevel.Warning);
     builder.Logging.AddFilter("Microsoft.EntityFrameworkCore.Database.Command", LogLevel.None);
+
+    // The worker reports each delivery itself. The HTTP client would add four lines per
+    // request, with the full address in each.
+    builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.Warning);
 }
 
 var app = builder.Build();
 
-// `dotnet run -- migrate` and `dotnet run -- keys ...` do one thing and exit.
+// `dotnet run -- migrate`, `-- keys ...` and the rest run in place of the server.
 // The server never migrates on its own.
 if (command)
 {
-    Environment.ExitCode = await AdminCommands.RunAsync(args, app.Services, Console.Out);
+    // Ctrl+C and a stop from the process manager end `webhooks deliver` between requests.
+    using var stopping = new CancellationTokenSource();
+    void Stop(PosixSignalContext context)
+    {
+        context.Cancel = true;
+        stopping.Cancel();
+    }
+
+    using var interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, Stop);
+    using var terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, Stop);
+    try
+    {
+        Environment.ExitCode = await AdminCommands.RunAsync(args, app.Services, Console.Out, stopping.Token);
+    }
+    catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+    {
+        Environment.ExitCode = 130;
+    }
+
     return;
 }
 

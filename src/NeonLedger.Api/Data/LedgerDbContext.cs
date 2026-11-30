@@ -5,6 +5,7 @@ using NeonLedger.Domain;
 using NeonLedger.Events;
 using NeonLedger.Idempotency;
 using NeonLedger.Payments;
+using NeonLedger.Webhooks;
 
 namespace NeonLedger.Data;
 
@@ -25,6 +26,10 @@ public sealed class LedgerDbContext(DbContextOptions<LedgerDbContext> options) :
     public DbSet<Caller> Callers => Set<Caller>();
 
     public DbSet<ApiKey> ApiKeys => Set<ApiKey>();
+
+    public DbSet<WebhookSubscription> WebhookSubscriptions => Set<WebhookSubscription>();
+
+    public DbSet<WebhookAttempt> WebhookAttempts => Set<WebhookAttempt>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -163,6 +168,39 @@ public sealed class LedgerDbContext(DbContextOptions<LedgerDbContext> options) :
             record.Property(r => r.Key).HasMaxLength(IdempotencyRecord.MaxKeyLength);
             record.Property(r => r.Operation).HasMaxLength(64);
             record.Property(r => r.RequestHash).HasColumnType("char(64)");
+        });
+
+        modelBuilder.Entity<WebhookSubscription>(subscription =>
+        {
+            subscription.ToTable("webhook_subscriptions", table =>
+                table.HasCheckConstraint("ck_webhook_subscriptions_status", "status IN ('active', 'paused', 'removed')"));
+            subscription.HasKey(s => s.Id);
+            subscription.Property(s => s.Id).ValueGeneratedNever();
+            subscription.Property(s => s.Url).HasMaxLength(WebhookSubscription.MaxUrlLength);
+            subscription.Property(s => s.Secret).HasMaxLength(80);
+            subscription.Property(s => s.Status).HasConversion(Lowercase<WebhookStatus>()).HasMaxLength(8);
+            subscription.Property(s => s.LastError).HasMaxLength(WebhookSubscription.MaxErrorLength);
+
+            // An update from a worker whose lease was taken over matches no row and is refused.
+            subscription.Property(s => s.LeaseId).IsConcurrencyToken();
+            subscription.Ignore(s => s.Cursor);
+
+            // Serves the worker's question: which active subscription is due next.
+            subscription.HasIndex(s => new { s.NextAttemptAt, s.Id }).HasFilter("status = 'active'");
+        });
+
+        modelBuilder.Entity<WebhookAttempt>(attempt =>
+        {
+            attempt.ToTable("webhook_attempts");
+            attempt.HasKey(a => a.Id);
+            attempt.Property(a => a.Id).UseIdentityAlwaysColumn();
+            attempt.Property(a => a.EventType).HasMaxLength(EventRecord.MaxTypeLength);
+            attempt.Property(a => a.Error).HasMaxLength(WebhookSubscription.MaxErrorLength);
+            attempt.Ignore(a => a.Succeeded);
+            attempt.HasOne<WebhookSubscription>().WithMany().HasForeignKey(a => a.SubscriptionId).OnDelete(DeleteBehavior.Restrict);
+
+            // Serves "the latest attempts for this subscription".
+            attempt.HasIndex(a => new { a.SubscriptionId, a.Id }).IsDescending(false, true);
         });
 
         modelBuilder.Entity<Caller>(caller =>

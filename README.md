@@ -8,13 +8,13 @@ It keeps accounts, the transactions between them, and payments that take time to
 - **A retry never pays twice.** Writes carry an idempotency key, and a repeat returns the first response.
 - **Two payments cannot spend the same money.** Concurrent writes against one account queue; they do not race. Funds promised to a pending payment are held and cannot be spent by anything else.
 - **History is not edited.** Posted transactions are append-only, a mistake is corrected by posting a reversal, and a payment's status only moves forward.
-- **Nothing happens silently.** Every change writes an event in the same database transaction, and the feed of those events cannot skip one.
+- **Nothing happens silently.** Every change writes an event in the same database transaction, and the feed of those events cannot skip one. Subscribers are sent them in the same order, signed, and retried until they are accepted.
 
 I spent four years building payment and digital banking systems in C#. None of this code or design comes from an employer; it is written from scratch to show how I approach the problem.
 
 ## Status
 
-Built: the ledger core, payments with two lifecycles (instant, and ACH-style pending → settled → returned), settlement runs that settle what is due in batches, an event feed, callers that authenticate with API keys, and a browser console that runs against a simulation or against the service itself. Each is complete for what it claims below.
+Built: the ledger core, payments with two lifecycles (instant, and ACH-style pending → settled → returned), settlement runs that settle what is due in batches, an event feed, webhooks that deliver that feed to subscribers, callers that authenticate with API keys, and a browser console that runs against a simulation or against the service itself. Each is complete for what it claims below.
 
 It is not a payments product. Any caller with a key can reach every account, and nothing here talks to a bank or a payment network: a settlement run happens when something starts one, and a return when a caller says so (see [Known limits](#known-limits) and [Roadmap](#roadmap)). It has not run in production.
 
@@ -56,10 +56,14 @@ The important rules are enforced twice: in the application, where a violation be
 | A payment only moves forward, and its facts never change | Status checked under a lock on the payment row | Trigger on every update; `CHECK`s tie each status to its evidence | `PaymentTests`, `PaymentConcurrencyTests`, `DatabaseRuleTests` |
 | Stored balances and holds match their sources | Changed in one database transaction with the entries or payment | | `IntegrityTests`, `HoldIntegrityTests` |
 | The event feed never skips an event | Ordered by database transaction id, and held back while an older transaction is open | Events written in the same transaction as the change | `EventFeedTests` |
+| A webhook subscriber gets every event, in feed order | One cursor per subscription, moved only when the receiver has accepted the event | | `WebhookDeliveryTests` |
+| Two workers never deliver to one subscription at once, and a stalled one cannot undo another's progress | A lease taken in one statement; every save checks the lease is still the worker's | Row lock for the length of the claim | `WebhookConcurrencyTests` |
 
 The concurrency tests were checked the hard way. Removing the lock ordering fails the opposing-transfers test; removing the account row lock fails the double-spend test; removing the payment row lock fails the settle-versus-cancel test; ignoring holds in the funds check fails the held-funds test; and dropping the transaction-id filter from the feed fails the out-of-order commit test.
 
 So were the settlement tests: taking the row lock out of a run fails both overlap tests, and leaving a batch's holds in place fails five. The authentication tests were checked the same way. Removing the default policy fails eight tests, ignoring revocation fails two, and letting a read-only key write fails one.
+
+And the webhook tests. Letting a worker claim a subscription that is already leased fails the overlap test and the stalled-worker test. Saving without checking the lease fails the stalled-worker test and the one that pauses a subscription in the middle of a turn. Carrying on past a failed delivery fails seven tests, dropping the wait between attempts fails three, and leaving the timestamp out of the signature fails three, each of which works the signature out without the ledger's signing code.
 
 ## Run it
 
@@ -285,6 +289,70 @@ No key, or one the ledger does not accept, is a `401` with the code `unauthentic
 
 Keys are managed from the command line and not over HTTP. Whoever can run the program against the database already has more access than any key grants, so there is no first-key problem to solve and no administrative endpoint to protect.
 
+## Webhooks
+
+A **subscription** is a URL the ledger sends events to. It gets what a reader of `GET /v1/events` would get, in the same order, without having to ask.
+
+```bash
+dotnet run --project src/NeonLedger.Api -- webhooks add https://example.com/hooks
+dotnet run --project src/NeonLedger.Api -- webhooks add https://example.com/hooks --events payment.settled,payment.returned
+dotnet run --project src/NeonLedger.Api -- webhooks list
+dotnet run --project src/NeonLedger.Api -- webhooks attempts <id>      # the last 20 attempts and how each went
+dotnet run --project src/NeonLedger.Api -- webhooks pause <id>         # also: resume, remove
+dotnet run --project src/NeonLedger.Api -- webhooks deliver            # the worker. Runs until stopped.
+```
+
+`webhooks add` prints the subscription's signing secret once, and `--quiet` prints only the secret. A new subscription gets events from now on; `--from-start` sends it everything the feed holds. The URL must be `https`, except for an address on the same machine.
+
+Nothing is sent by the API process. `webhooks deliver` is a separate, long-running worker that reads the feed and makes the requests. Run one beside the API, or several: they share the work and never deliver to the same subscription at the same time. `webhooks deliver --once` sends what is waiting and exits, with a non-zero code if something could not be delivered.
+
+### What a receiver gets
+
+```
+POST /hooks
+Content-Type: application/json
+Neon-Ledger-Event: payment.settled
+Neon-Ledger-Delivery: 100175-193
+Neon-Ledger-Signature: t=1796065105,v1=5f2c…
+
+{"cursor":"100175-193","type":"payment.settled","occurredAt":"…","data":{…}}
+```
+
+The body is the event exactly as the feed returns it. `Neon-Ledger-Delivery` is the event's cursor, and it is the same every time the same event is sent.
+
+A receiver has three things to do, and [`examples/webhook-receiver`](examples/webhook-receiver/receiver.mjs) does them in Node with no dependencies:
+
+1. **Check the signature.** `v1` is HMAC-SHA256, in hex, of the timestamp `t`, a dot, and the body exactly as it arrived, keyed with the subscription's secret.
+2. **Refuse an old timestamp.** The time is signed with the body so that a request someone captured cannot be sent again later.
+3. **Drop a repeat.** Delivery is at least once. The same event arrives twice when a worker stops after the receiver has accepted it and before the ledger has recorded that. Dropping a `Neon-Ledger-Delivery` already seen makes that harmless.
+
+Answer `2xx` once the event is dealt with. Any other answer, a redirect included, or no answer within ten seconds, is a failure.
+
+### When a receiver is down
+
+Each subscription is sent its events one at a time, in feed order. An event that fails is tried again before anything after it is sent, so a receiver never sees `payment.settled` before `payment.created`.
+
+The wait before another attempt grows with each failure in a row: 10 seconds, 30 seconds, 2 minutes, 10 minutes, 30 minutes, then an hour each time. After 20 failures in a row, about fifteen hours, the subscription is paused and stays paused until `webhooks resume`. It keeps its place in the feed throughout, so nothing is lost while it is down. One subscription failing does not delay another.
+
+The worker's settings are under `Webhooks` in configuration: `PollInterval` (1 second), `Timeout` (10 seconds), `Lease` (60 seconds), `PauseAfterFailures` (20) and `MaxEventsPerTurn` (100). Set one with an environment variable such as `Webhooks__Timeout=00:00:05`.
+
+### Try it
+
+With the ledger running as in [Run it](#run-it), in a second terminal:
+
+```bash
+export WEBHOOK_SECRET=$(dotnet run --project src/NeonLedger.Api -- webhooks add http://localhost:4000/hooks --quiet | tail -n 1)
+node examples/webhook-receiver/receiver.mjs
+```
+
+And in a third:
+
+```bash
+dotnet run --project src/NeonLedger.Api -- webhooks deliver
+```
+
+Post a transaction and the receiver prints a `verified` line for it. Stop the receiver, post a few more, and `webhooks list` shows the subscription falling behind and when the next attempt is due. Start the receiver again and they arrive in order.
+
 ## API
 
 Everything under `/v1` needs an API key, and a `POST` needs one that may write. `GET /health` and the OpenAPI document are open.
@@ -325,7 +393,7 @@ A transaction can have more than two entries, so one payment can carry its fee:
 
 **Idempotency.** A key belongs to the caller that sent it: two callers can use the same key text without meeting, and a caller's retry is still a replay after it changes its API key. The key is stored with a hash of the request. The same key with the same request replays the stored response, success or refusal. The same key with a different request is refused (`idempotency_key_reused`). A request that fails validation never reaches the ledger and does not use up its key.
 
-**Events.** `transaction.posted`, `payment.created`, `payment.settled`, `payment.canceled`, `payment.returned`. Each carries the transaction or payment in the same shape the API returns it.
+**Events.** `transaction.posted`, `payment.created`, `payment.settled`, `payment.canceled`, `payment.returned`. Each carries the transaction or payment in the same shape the API returns it. Read them from the feed, or have them sent to you: see [Webhooks](#webhooks).
 
 **Errors.** Every error is an RFC 9457 problem document. Refusals carry a `code`: `unauthenticated`, `forbidden`, `insufficient_funds`, `account_not_found`, `currency_mismatch`, `already_reversed`, `reversal_not_reversible`, `transaction_belongs_to_payment`, `transaction_not_found`, `payment_not_found`, `invalid_payment_state`, `idempotency_key_required`, `idempotency_key_too_long`, `idempotency_key_reused`, `validation_failed`.
 
@@ -355,11 +423,21 @@ A transaction can have more than two entries, so one payment can carry its fee:
 
 **The event feed orders by database transaction, not by event id.** "Give me events with an id above the last one I saw" loses events: ids are assigned at insert, not at commit, so a slow transaction can commit a lower id after a reader has moved past it. The feed returns only events from transactions older than every transaction still in progress, and orders by transaction id. That set can no longer change, so a cursor never skips. The cost is that one long write transaction anywhere on the PostgreSQL server delays the feed until it finishes. Events are late, never lost.
 
+**A webhook subscription is a reader of the feed, not a queue of its own.** The usual design writes a row per event per subscriber and works through them. Here a subscription is one row with a cursor, and the worker does for it what any reader of the feed does: read what comes after the cursor, send it, move the cursor. There is no second copy of the events to keep in step with the first, and order comes for free.
+
+**In order, and a failure holds the line.** A ledger's events are about the same few objects, and their order is the story: created, then settled, then returned. Sending past a failed event would mean every receiver has to cope with a return arriving before its payment. The price is that one event a receiver can never accept stops that subscription, which is why it pauses after enough failures and waits for a person.
+
+**A lease, not a lock held across the request.** The obvious way to keep two workers off one subscription is to lock its row for the length of the delivery. That would hold a database transaction open for as long as a receiver takes to answer, and the event feed is held back by every open transaction: one slow receiver would delay events for every reader. So a worker claims a subscription by writing "mine until this time" and committing, and makes the request with nothing open. Each save after that checks the lease is still its own. A worker that stalls past its lease finds its save refused and cannot move the cursor back over another worker's progress.
+
+**Webhooks are delivered by their own process.** The API answers requests and holds no state between them. A background loop inside it would make every copy of the API a worker too, whether or not that was wanted, and would tie delivery to the API's restarts. A separate command scales on its own and can be stopped without anything else noticing.
+
+**Subscriptions are added by an operator, not by a caller.** A subscription tells the ledger to make requests to an address. Offered to anyone with a key, that is a way to make the ledger call things it should not. Until accounts and events belong to callers there is also nobody for a subscription to belong to.
+
 **The database defends its own invariants.** The balanced-transaction rule, append-only history and the payment state machine are triggers and constraints written by hand in the migrations. An application bug, a script or a second service sharing the database cannot commit an unbalanced transaction, rewrite history or move a payment backward.
 
-**EF Core, with SQL where it matters.** EF Core does the mapping, the migrations and the ordinary queries. The statements where the exact SQL is the point (the row locks, the idempotency insert, the event feed, the integrity check) are written out.
+**EF Core, with SQL where it matters.** EF Core does the mapping, the migrations and the ordinary queries. The statements where the exact SQL is the point (the row locks, the idempotency insert, the event feed, the webhook claim, the integrity check) are written out.
 
-**One project, folders by concern.** `Domain`, `Ledger`, `Payments`, `Events`, `Idempotency`, `Access`, `Data`, `Api`. It is a small service, and splitting it into several assemblies would add ceremony without adding a boundary anything depends on.
+**One project, folders by concern.** `Domain`, `Ledger`, `Payments`, `Events`, `Webhooks`, `Idempotency`, `Access`, `Data`, `Api`. It is a small service, and splitting it into several assemblies would add ceremony without adding a boundary anything depends on.
 
 ## Tests
 
@@ -374,6 +452,10 @@ CI runs formatting, a build with warnings as errors, and the tests on every push
 ```bash
 cd console && NEON_LEDGER_KEY=$KEY npm run parity    # needs the ledger running on localhost:5080
 ```
+
+The same job subscribes the example receiver before the script runs and delivers to it afterwards. It passes only if the receiver verified one delivery for every event in the feed and refused none.
+
+The webhook tests replace the network with a stand-in and move the clock by hand, so the test that fails four times, waits out each backoff and then sits paused for two days takes a fraction of a second. `WebhookTransportTests` is the exception: it sends real requests to a real listener on the machine.
 
 ### Changing the schema
 
@@ -394,15 +476,19 @@ The server never migrates on start. Apply migrations with `dotnet run --project 
 - **A busy account is still a queue for everything but settlement.** Every write that touches an account waits for the one before it. Settlement runs batch their entries, so a settlement account is written once per batch. Deposits, instant payments and returns still write it once each, and a very busy one would need sharding, which is not built.
 - **A payment has one source, one destination and no fee.** A payment with a fee can be posted as a multi-entry transaction, but not yet as a payment with a lifecycle. There are no partial returns.
 - **One currency per transaction.** There is no foreign exchange. Currency codes are checked for shape, not against the ISO 4217 list.
-- **The event feed is pull-only**, and a long write transaction on the same PostgreSQL server delays it.
+- **A long write transaction on the same PostgreSQL server delays the event feed**, and webhooks with it. A webhook also waits for the worker's next look at the feed, a second by default.
+- **One event a receiver never accepts stops that subscription.** That is the cost of delivering in order. There is no way to skip an event or set it aside; someone has to fix the receiver and resume the subscription.
+- **Webhook signing secrets are stored as they are.** Signing needs the secret itself, so a hash will not do, and encrypting them with a key held elsewhere is not built. A copy of the database holds working signing secrets. A secret cannot be replaced: a new one means a new subscription.
+- **A subscription that starts "from now" can get a few events from just before**: those written while an older database transaction was still open.
+- **Webhook addresses are checked for `https` and nothing else.** The worker will call whatever the address resolves to, a private one included. That is acceptable only because subscriptions are added from the command line.
+- **Delivery attempts are kept forever**, like idempotency keys. Subscriptions do not belong to callers.
 - **Idempotency keys are kept forever.** There is no expiry job.
 - **The integrity check reads every entry.** It is an operational tool for a schedule, not something to call per request.
 
 ## Roadmap
 
-1. **Webhooks** delivered from the event feed, with retries.
-2. **Accounts owned by callers**, so a key reaches only its own.
-3. **A settlement calendar**: business days, holidays and cutoff times.
+1. **Accounts owned by callers**, so a key reaches only its own, and webhook subscriptions that belong to a caller and carry only its events.
+2. **A settlement calendar**: business days, holidays and cutoff times.
 
 ## License
 
