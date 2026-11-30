@@ -7,7 +7,7 @@ using NeonLedger.Domain;
 
 namespace NeonLedger.Events;
 
-public sealed record StoredEvent(long Id, long Txid, string Type, string Payload, DateTimeOffset OccurredAt)
+public sealed record StoredEvent(long Id, long Txid, Guid OwnerId, string Type, string Payload, DateTimeOffset OccurredAt)
 {
     public EventCursor Cursor => new(Txid, Id);
 }
@@ -35,8 +35,9 @@ public sealed class EventLog(LedgerDbContext db, TimeProvider clock, IOptions<Js
     private readonly JsonSerializerOptions _json = json.Value.SerializerOptions;
 
     /// <summary>Queues an event to be saved with the caller's next <c>SaveChanges</c>.</summary>
-    public void Append<T>(string type, T data) =>
+    public void Append<T>(Guid ownerId, string type, T data) =>
         db.Events.Add(EventRecord.Create(
+            ownerId,
             type,
             JsonSerializer.Serialize(data, _json),
             Timestamps.ToStoredPrecision(clock.GetUtcNow())));
@@ -54,8 +55,8 @@ public sealed class EventLog(LedgerDbContext db, TimeProvider clock, IOptions<Js
         return new EventCursor(horizon - 1, long.MaxValue);
     }
 
-    /// <summary>How many readable events come after <paramref name="after"/>.</summary>
-    public Task<int> CountAfterAsync(EventCursor after, CancellationToken cancellationToken) =>
+    /// <summary>How many readable events come after <paramref name="after"/>, for one owner or for all.</summary>
+    public Task<int> CountAfterAsync(EventCursor after, Guid? ownerId, CancellationToken cancellationToken) =>
         db.Database
             .SqlQuery<int>(
                 $"""
@@ -63,17 +64,23 @@ public sealed class EventLog(LedgerDbContext db, TimeProvider clock, IOptions<Js
                 FROM events
                 WHERE (txid, id) > ({after.Txid}, {after.Id})
                   AND txid < pg_snapshot_xmin(pg_current_snapshot())::text::bigint
+                  AND ({ownerId}::uuid IS NULL OR owner_id = {ownerId}::uuid)
                 """)
             .SingleAsync(cancellationToken);
 
-    public Task<List<StoredEvent>> ReadAsync(EventCursor after, int limit, CancellationToken cancellationToken) =>
+    /// <summary>
+    /// The next events after <paramref name="after"/>, oldest first: one owner's, or everyone's
+    /// when <paramref name="ownerId"/> is null. Only an operator's tools read everyone's.
+    /// </summary>
+    public Task<List<StoredEvent>> ReadAsync(EventCursor after, int limit, Guid? ownerId, CancellationToken cancellationToken) =>
         db.Database
             .SqlQuery<StoredEvent>(
                 $"""
-                SELECT id, txid, type, payload::text AS payload, occurred_at
+                SELECT id, txid, owner_id, type, payload::text AS payload, occurred_at
                 FROM events
                 WHERE (txid, id) > ({after.Txid}, {after.Id})
                   AND txid < pg_snapshot_xmin(pg_current_snapshot())::text::bigint
+                  AND ({ownerId}::uuid IS NULL OR owner_id = {ownerId}::uuid)
                 ORDER BY txid, id
                 LIMIT {limit}
                 """)

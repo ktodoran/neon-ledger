@@ -37,16 +37,16 @@ public sealed class LedgerService(LedgerDbContext db, TimeProvider clock, EventL
     public const int MaxEntries = 100;
 
     /// <summary>Posts a balanced transaction. The command is assumed to have passed <see cref="PostTransactionValidator"/>.</summary>
-    public Task<Result<JournalTransaction>> PostAsync(PostTransaction command, CancellationToken cancellationToken) =>
-        PostAsync(command, reverses: null, releases: [], cancellationToken);
+    public Task<Result<JournalTransaction>> PostAsync(Guid ownerId, PostTransaction command, CancellationToken cancellationToken) =>
+        PostAsync(ownerId, command, reverses: null, releases: [], cancellationToken);
 
     /// <summary>Posts a transaction and releases a hold on one of its accounts at the same time.</summary>
-    public Task<Result<JournalTransaction>> PostAsync(PostTransaction command, HoldRelease release, CancellationToken cancellationToken) =>
-        PostAsync(command, reverses: null, [release], cancellationToken);
+    public Task<Result<JournalTransaction>> PostAsync(Guid ownerId, PostTransaction command, HoldRelease release, CancellationToken cancellationToken) =>
+        PostAsync(ownerId, command, reverses: null, [release], cancellationToken);
 
     /// <summary>Posts a transaction and releases several holds at the same time, as a settlement batch does.</summary>
-    public Task<Result<JournalTransaction>> PostAsync(PostTransaction command, IReadOnlyList<HoldRelease> releases, CancellationToken cancellationToken) =>
-        PostAsync(command, reverses: null, releases, cancellationToken);
+    public Task<Result<JournalTransaction>> PostAsync(Guid ownerId, PostTransaction command, IReadOnlyList<HoldRelease> releases, CancellationToken cancellationToken) =>
+        PostAsync(ownerId, command, reverses: null, releases, cancellationToken);
 
     /// <summary>
     /// Locks accounts for the rest of the database transaction, always in id order.
@@ -56,24 +56,28 @@ public sealed class LedgerService(LedgerDbContext db, TimeProvider clock, EventL
     /// The lock is FOR NO KEY UPDATE, the one an ordinary UPDATE takes. It excludes every
     /// other writer of the row, but not a foreign-key check, so a transaction that only
     /// refers to an account (a new pending payment naming its destination) is not held up.
+    ///
+    /// Only <paramref name="ownerId"/>'s accounts are found. An id that belongs to another
+    /// caller is missing from the result exactly as an id that does not exist is, which is
+    /// what keeps one caller's books closed to another.
     /// </summary>
-    public async Task<Dictionary<Guid, Account>> LockAccountsAsync(IEnumerable<Guid> accountIds, CancellationToken cancellationToken)
+    public async Task<Dictionary<Guid, Account>> LockAccountsAsync(Guid ownerId, IEnumerable<Guid> accountIds, CancellationToken cancellationToken)
     {
         EnsureInTransaction();
         var ids = accountIds.Distinct().ToArray();
         return await db.Accounts
-            .FromSql($"SELECT * FROM accounts WHERE id = ANY({ids}) ORDER BY id FOR NO KEY UPDATE")
+            .FromSql($"SELECT * FROM accounts WHERE id = ANY({ids}) AND owner_id = {ownerId} ORDER BY id FOR NO KEY UPDATE")
             .ToDictionaryAsync(a => a.Id, cancellationToken);
     }
 
     /// <summary>Posts the mirror image of a transaction. A transaction can be reversed once.</summary>
-    public async Task<Result<JournalTransaction>> ReverseAsync(Guid transactionId, CancellationToken cancellationToken)
+    public async Task<Result<JournalTransaction>> ReverseAsync(Guid ownerId, Guid transactionId, CancellationToken cancellationToken)
     {
         EnsureInTransaction();
 
         // Lock the original so two reversals of it cannot both pass the check below.
         var locked = await db.Transactions
-            .FromSql($"SELECT * FROM transactions WHERE id = {transactionId} FOR UPDATE")
+            .FromSql($"SELECT * FROM transactions WHERE id = {transactionId} AND owner_id = {ownerId} FOR UPDATE")
             .ToListAsync(cancellationToken);
         var original = locked.SingleOrDefault();
         if (original is null)
@@ -108,10 +112,11 @@ public sealed class LedgerService(LedgerDbContext db, TimeProvider clock, EventL
             .OrderBy(e => e.Id)
             .Select(e => new EntryLine(e.AccountId, e.Direction == Direction.Debit ? Direction.Credit : Direction.Debit, e.Amount))
             .ToList();
-        return await PostAsync(new PostTransaction($"Reversal of {transactionId}", mirrored), transactionId, releases: [], cancellationToken);
+        return await PostAsync(ownerId, new PostTransaction($"Reversal of {transactionId}", mirrored), transactionId, releases: [], cancellationToken);
     }
 
     private async Task<Result<JournalTransaction>> PostAsync(
+        Guid ownerId,
         PostTransaction command,
         Guid? reverses,
         IReadOnlyList<HoldRelease> releases,
@@ -120,7 +125,7 @@ public sealed class LedgerService(LedgerDbContext db, TimeProvider clock, EventL
         EnsureInTransaction();
 
         var ids = command.Entries.Select(e => e.AccountId).Distinct().ToArray();
-        var accounts = await LockAccountsAsync(ids, cancellationToken);
+        var accounts = await LockAccountsAsync(ownerId, ids, cancellationToken);
 
         foreach (var id in ids)
         {
@@ -175,7 +180,7 @@ public sealed class LedgerService(LedgerDbContext db, TimeProvider clock, EventL
             accounts[accountId].ReleaseHold(amount);
         }
 
-        var transaction = JournalTransaction.Create(command.Description, currency, reverses, clock.GetUtcNow());
+        var transaction = JournalTransaction.Create(ownerId, command.Description, currency, reverses, clock.GetUtcNow());
         foreach (var line in command.Entries)
         {
             var balanceAfter = accounts[line.AccountId].Apply(line.Direction, line.Amount);
@@ -187,7 +192,7 @@ public sealed class LedgerService(LedgerDbContext db, TimeProvider clock, EventL
 
         // Saved second because the event carries the entry ids the first save assigned.
         // Both saves are inside the caller's database transaction.
-        events.Append(EventTypes.TransactionPosted, TransactionResponse.From(transaction));
+        events.Append(ownerId, EventTypes.TransactionPosted, TransactionResponse.From(transaction));
         await db.SaveChangesAsync(cancellationToken);
         return transaction;
     }

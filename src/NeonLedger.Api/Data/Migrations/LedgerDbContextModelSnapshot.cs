@@ -128,8 +128,15 @@ namespace NeonLedger.Data.Migrations
                         .HasColumnType("character varying(6)")
                         .HasColumnName("normal_balance");
 
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
                     b.HasKey("Id")
                         .HasName("pk_accounts");
+
+                    b.HasIndex("OwnerId", "Id")
+                        .HasDatabaseName("ix_accounts_owner_id_id");
 
                     b.ToTable("accounts", null, t =>
                         {
@@ -217,6 +224,10 @@ namespace NeonLedger.Data.Migrations
                         .HasColumnType("character varying(255)")
                         .HasColumnName("description");
 
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
                     b.Property<DateTimeOffset>("PostedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("posted_at");
@@ -248,6 +259,10 @@ namespace NeonLedger.Data.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("occurred_at");
 
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
                     b.Property<string>("Payload")
                         .IsRequired()
                         .HasColumnType("jsonb")
@@ -270,6 +285,9 @@ namespace NeonLedger.Data.Migrations
 
                     b.HasIndex("Txid", "Id")
                         .HasDatabaseName("ix_events_txid_id");
+
+                    b.HasIndex("OwnerId", "Txid", "Id")
+                        .HasDatabaseName("ix_events_owner_id_txid_id");
 
                     b.ToTable("events", (string)null);
                 });
@@ -346,6 +364,10 @@ namespace NeonLedger.Data.Migrations
                     b.Property<DateOnly>("EffectiveDate")
                         .HasColumnType("date")
                         .HasColumnName("effective_date");
+
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
 
                     b.Property<string>("Rail")
                         .IsRequired()
@@ -477,6 +499,10 @@ namespace NeonLedger.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("id");
 
+                    b.Property<Guid?>("CallerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("caller_id");
+
                     b.Property<int>("ConsecutiveFailures")
                         .HasColumnType("integer")
                         .HasColumnName("consecutive_failures");
@@ -535,6 +561,9 @@ namespace NeonLedger.Data.Migrations
 
                     b.HasKey("Id")
                         .HasName("pk_webhook_subscriptions");
+
+                    b.HasIndex("CallerId")
+                        .HasDatabaseName("ix_webhook_subscriptions_caller_id");
 
                     b.HasIndex("NextAttemptAt", "Id")
                         .HasDatabaseName("ix_webhook_subscriptions_next_attempt_at_id")
@@ -637,6 +666,15 @@ namespace NeonLedger.Data.Migrations
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired()
                         .HasConstraintName("fk_webhook_attempts_webhook_subscriptions_subscription_id");
+                });
+
+            modelBuilder.Entity("NeonLedger.Webhooks.WebhookSubscription", b =>
+                {
+                    b.HasOne("NeonLedger.Access.Caller", null)
+                        .WithMany()
+                        .HasForeignKey("CallerId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("fk_webhook_subscriptions_callers_caller_id");
                 });
 
             modelBuilder.Entity("NeonLedger.Domain.JournalTransaction", b =>

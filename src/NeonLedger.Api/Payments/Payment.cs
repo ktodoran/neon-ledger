@@ -41,6 +41,9 @@ public sealed class Payment
 
     public Guid Id { get; private set; }
 
+    /// <summary>The caller that owns both of its accounts.</summary>
+    public Guid OwnerId { get; private set; }
+
     public PaymentRail Rail { get; private set; }
 
     public PaymentStatus Status { get; private set; }
@@ -79,6 +82,7 @@ public sealed class Payment
 
     public static Payment Create(
         Guid id,
+        Guid ownerId,
         PaymentRail rail,
         Guid sourceAccountId,
         Guid destinationAccountId,
@@ -92,6 +96,7 @@ public sealed class Payment
         return new Payment
         {
             Id = id,
+            OwnerId = ownerId,
             Rail = rail,
             Status = PaymentStatus.Pending,
             SourceAccountId = sourceAccountId,

@@ -94,12 +94,14 @@ public sealed class AuthenticationTests(LedgerApp app) : IClassFixture<LedgerApp
     }
 
     [Fact]
-    public async Task A_read_only_key_reads_everything_and_writes_nothing()
+    public async Task A_read_only_key_reads_its_callers_books_and_writes_nothing()
     {
         var payer = await app.CreateFundedAccountAsync("Watched payer", 5_000);
         var payee = await app.CreateAccountAsync("Watched payee");
         var payment = await app.CreatePaymentOkAsync(Payments.PaymentRail.Ach, payer, payee, 1_000);
-        var key = await app.IssueKeyAsync("auditor", AccessLevel.Read);
+
+        // A second key for the same caller, so it is looking at the same books.
+        var key = await app.IssueKeyAsync("tests", AccessLevel.Read);
         using var auditor = app.CreateClient(key.Token);
 
         string[] reads =
@@ -121,6 +123,7 @@ public sealed class AuthenticationTests(LedgerApp app) : IClassFixture<LedgerApp
         settle.Headers.Add(Idempotent.KeyHeader, NewKey());
         var settled = await auditor.SendAsync(settle, Ct);
 
+        Assert.Equal(key.CallerId, app.CallerId);
         Assert.Equal(HttpStatusCode.Forbidden, open.StatusCode);
         Assert.Equal("forbidden", await ReadCodeAsync(open));
         Assert.Equal(HttpStatusCode.Forbidden, settled.StatusCode);
@@ -140,42 +143,40 @@ public sealed class AuthenticationTests(LedgerApp app) : IClassFixture<LedgerApp
     [Fact]
     public async Task Two_callers_may_use_the_same_idempotency_key_without_meeting()
     {
-        var funding = await app.CreateFundingAccountAsync();
-        var first = await app.CreateAccountAsync("First caller's customer");
-        var second = await app.CreateAccountAsync("Second caller's customer");
-        using var one = app.CreateClient((await app.IssueKeyAsync("billing")).Token);
-        using var two = app.CreateClient((await app.IssueKeyAsync("payroll")).Token);
+        var one = await app.NewCallerAsync("billing");
+        var two = await app.NewCallerAsync("payroll");
+        var first = await one.CreateAccountAsync("Billing's customer");
+        var second = await two.CreateAccountAsync("Payroll's customer");
         var key = NewKey();
 
-        var fromOne = await PostAsync(one, key, "Billing deposit", Debit(funding, 700), Credit(first, 700));
-        var fromTwo = await PostAsync(two, key, "Payroll deposit", Debit(funding, 900), Credit(second, 900));
+        var fromOne = await one.PostAsync(key, "Billing deposit", Debit(await one.CreateFundingAccountAsync(), 700), Credit(first, 700));
+        var fromTwo = await two.PostAsync(key, "Payroll deposit", Debit(await two.CreateFundingAccountAsync(), 900), Credit(second, 900));
 
         // Neither is a replay of the other, and neither is refused for reusing a key.
         Assert.Equal(HttpStatusCode.Created, fromOne.StatusCode);
         Assert.Equal(HttpStatusCode.Created, fromTwo.StatusCode);
         Assert.False(fromTwo.Headers.Contains(Idempotent.ReplayedHeader));
-        Assert.Equal(700, (await app.GetAccountAsync(first.Id)).Balance);
-        Assert.Equal(900, (await app.GetAccountAsync(second.Id)).Balance);
+        Assert.Equal(700, (await one.GetAccountAsync(first.Id)).Balance);
+        Assert.Equal(900, (await two.GetAccountAsync(second.Id)).Balance);
     }
 
     [Fact]
     public async Task A_retry_is_still_a_replay_after_the_caller_changes_its_key()
     {
-        var funding = await app.CreateFundingAccountAsync();
-        var customer = await app.CreateAccountAsync("Rotating caller's customer");
-        var oldKey = await app.IssueKeyAsync("rotating");
+        var before = await app.NewCallerAsync("rotating");
         var newKey = await app.IssueKeyAsync("rotating");
-        using var before = app.CreateClient(oldKey.Token);
-        using var after = app.CreateClient(newKey.Token);
+        var after = new LedgerCaller(app.CreateClient(newKey.Token), newKey.CallerId);
+        var funding = await before.CreateFundingAccountAsync();
+        var customer = await before.CreateAccountAsync("Rotating caller's customer");
         var key = NewKey();
 
-        var first = await PostAsync(before, key, "Deposit", Debit(funding, 400), Credit(customer, 400));
-        var retry = await PostAsync(after, key, "Deposit", Debit(funding, 400), Credit(customer, 400));
+        var first = await before.PostAsync(key, "Deposit", Debit(funding, 400), Credit(customer, 400));
+        var retry = await after.PostAsync(key, "Deposit", Debit(funding, 400), Credit(customer, 400));
 
-        Assert.Equal(oldKey.CallerId, newKey.CallerId);
+        Assert.Equal(before.CallerId, after.CallerId);
         Assert.Equal(HttpStatusCode.Created, first.StatusCode);
         Assert.Equal("true", Assert.Single(retry.Headers.GetValues(Idempotent.ReplayedHeader)));
-        Assert.Equal(400, (await app.GetAccountAsync(customer.Id)).Balance);
+        Assert.Equal(400, (await after.GetAccountAsync(customer.Id)).Balance);
     }
 
     [Fact]
@@ -193,16 +194,6 @@ public sealed class AuthenticationTests(LedgerApp app) : IClassFixture<LedgerApp
         Assert.Equal(64, secret.Length);
         Assert.DoesNotContain(secret, row, StringComparison.OrdinalIgnoreCase);
         Assert.Contains(key.KeyId, row);
-    }
-
-    private static Task<HttpResponseMessage> PostAsync(HttpClient client, string key, string description, params EntryRequest[] entries)
-    {
-        var request = new HttpRequestMessage(HttpMethod.Post, "/v1/transactions")
-        {
-            Content = JsonContent.Create(new PostTransactionRequest(description, entries), options: Json),
-        };
-        request.Headers.Add(Idempotent.KeyHeader, key);
-        return client.SendAsync(request, Ct);
     }
 
     private static async Task<string> ReadDetailAsync(HttpResponseMessage response)

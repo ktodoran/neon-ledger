@@ -74,7 +74,7 @@ public static class TransactionEndpoints
             idempotencyKey!,
             "post_transaction",
             command,
-            async ct => Describe(await ledger.PostAsync(command, ct)),
+            async ct => Describe(await ledger.PostAsync(caller.Id, command, ct)),
             cancellationToken);
         return Idempotent.ToResult(result, createdAt: "/v1/transactions/");
     }
@@ -97,17 +97,18 @@ public static class TransactionEndpoints
             idempotencyKey!,
             "reverse_transaction",
             id,
-            async ct => Describe(await ledger.ReverseAsync(id, ct)),
+            async ct => Describe(await ledger.ReverseAsync(caller.Id, id, ct)),
             cancellationToken);
         return Idempotent.ToResult(result, createdAt: "/v1/transactions/");
     }
 
-    private static async Task<IResult> GetAsync(Guid id, LedgerDbContext db, CancellationToken cancellationToken)
+    private static async Task<IResult> GetAsync(Guid id, LedgerDbContext db, CurrentCaller caller, CancellationToken cancellationToken)
     {
+        var ownerId = caller.Id;
         var transaction = await db.Transactions
             .AsNoTracking()
             .Include(t => t.Entries)
-            .SingleOrDefaultAsync(t => t.Id == id, cancellationToken);
+            .SingleOrDefaultAsync(t => t.Id == id && t.OwnerId == ownerId, cancellationToken);
         return transaction is null
             ? Problems.Result(LedgerError.TransactionNotFound(id))
             : Results.Ok(TransactionResponse.From(transaction));

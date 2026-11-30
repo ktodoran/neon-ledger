@@ -52,6 +52,11 @@ public sealed class LedgerDbContext(DbContextOptions<LedgerDbContext> options) :
             account.Property(a => a.Name).HasMaxLength(Account.MaxNameLength);
             account.Property(a => a.Currency).HasColumnType("char(3)");
             account.Property(a => a.NormalBalance).HasConversion(direction).HasMaxLength(6);
+
+            // Serves "this caller's accounts, oldest first". The foreign keys from owner_id to
+            // callers, and the triggers that keep one caller's rows apart from another's, are
+            // written by hand in the AccountOwnership migration.
+            account.HasIndex(a => new { a.OwnerId, a.Id });
         });
 
         modelBuilder.Entity<JournalTransaction>(transaction =>
@@ -158,6 +163,9 @@ public sealed class LedgerDbContext(DbContextOptions<LedgerDbContext> options) :
             record.Property(e => e.Type).HasMaxLength(EventRecord.MaxTypeLength);
             record.Property(e => e.Payload).HasColumnType("jsonb");
             record.HasIndex(e => new { e.Txid, e.Id });
+
+            // Serves one caller's reading of the feed.
+            record.HasIndex(e => new { e.OwnerId, e.Txid, e.Id });
         });
 
         modelBuilder.Entity<IdempotencyRecord>(record =>
@@ -184,6 +192,7 @@ public sealed class LedgerDbContext(DbContextOptions<LedgerDbContext> options) :
             // An update from a worker whose lease was taken over matches no row and is refused.
             subscription.Property(s => s.LeaseId).IsConcurrencyToken();
             subscription.Ignore(s => s.Cursor);
+            subscription.HasOne<Caller>().WithMany().HasForeignKey(s => s.CallerId).OnDelete(DeleteBehavior.Restrict);
 
             // Serves the worker's question: which active subscription is due next.
             subscription.HasIndex(s => new { s.NextAttemptAt, s.Id }).HasFilter("status = 'active'");

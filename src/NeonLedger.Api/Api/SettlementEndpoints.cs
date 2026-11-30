@@ -1,3 +1,4 @@
+using NeonLedger.Access;
 using NeonLedger.Payments;
 
 namespace NeonLedger.Api;
@@ -16,6 +17,7 @@ public static class SettlementEndpoints
     /// because it needs none: a payment settles once however many runs see it, so sending
     /// this twice settles nothing twice.
     /// </summary>
-    private static async Task<IResult> RunAsync(SettlementRunRequest? request, SettlementRunner runner, CancellationToken cancellationToken) =>
-        Results.Ok(SettlementRunResponse.From(await runner.RunAsync(request?.AsOf, cancellationToken)));
+    // A caller's run settles the caller's own payments. Settling everyone's is the `settle` command.
+    private static async Task<IResult> RunAsync(SettlementRunRequest? request, SettlementRunner runner, CurrentCaller caller, CancellationToken cancellationToken) =>
+        Results.Ok(SettlementRunResponse.From(await runner.RunAsync(caller.Id, request?.AsOf, cancellationToken)));
 }

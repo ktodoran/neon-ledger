@@ -98,11 +98,11 @@ public sealed class EventFeedTests(LedgerApp app) : IClassFixture<LedgerApp>
         // see the slow one.
         await using var slow = await app.OpenConnectionAsync();
         await using var slowTransaction = await slow.BeginTransactionAsync(Ct);
-        await ExecuteAsync(slow, "INSERT INTO events (type, payload, occurred_at) VALUES ('test.slow', '{}', now())");
+        await ExecuteAsync(slow, $"INSERT INTO events (owner_id, type, payload, occurred_at) VALUES ('{app.CallerId}', 'test.slow', '{"{}"}', now())");
 
         await using (var fast = await app.OpenConnectionAsync())
         {
-            await ExecuteAsync(fast, "INSERT INTO events (type, payload, occurred_at) VALUES ('test.fast', '{}', now())");
+            await ExecuteAsync(fast, $"INSERT INTO events (owner_id, type, payload, occurred_at) VALUES ('{app.CallerId}', 'test.fast', '{"{}"}', now())");
         }
 
         var whileOpen = (await app.Client.GetFromJsonAsync<EventPage>("/v1/events?limit=500", Json, Ct))!;

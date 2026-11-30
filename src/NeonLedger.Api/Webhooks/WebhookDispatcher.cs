@@ -115,7 +115,8 @@ public sealed class WebhookDispatcher(
                       AND EXISTS (
                           SELECT 1 FROM events e
                           WHERE (e.txid, e.id) > (s.cursor_txid, s.cursor_id)
-                            AND e.txid < pg_snapshot_xmin(pg_current_snapshot())::text::bigint)
+                            AND e.txid < pg_snapshot_xmin(pg_current_snapshot())::text::bigint
+                            AND (s.caller_id IS NULL OR e.owner_id = s.caller_id))
                     ORDER BY s.next_attempt_at, s.id
                     LIMIT 1
                     FOR UPDATE OF s SKIP LOCKED)
@@ -136,7 +137,7 @@ public sealed class WebhookDispatcher(
         var read = 0;
         while (read < _options.MaxEventsPerTurn)
         {
-            var page = await events.ReadAsync(subscription.Cursor, Math.Min(PageSize, _options.MaxEventsPerTurn - read), cancellationToken);
+            var page = await events.ReadAsync(subscription.Cursor, Math.Min(PageSize, _options.MaxEventsPerTurn - read), subscription.CallerId, cancellationToken);
             if (page.Count == 0)
             {
                 break;

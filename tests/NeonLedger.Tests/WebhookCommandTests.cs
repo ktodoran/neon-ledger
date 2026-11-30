@@ -46,6 +46,22 @@ public sealed class WebhookCommandTests(LedgerApp app) : IClassFixture<LedgerApp
         await RemoveAsync(host, line);
     }
 
+    [Fact]
+    public async Task A_subscription_can_be_limited_to_one_callers_events_by_name()
+    {
+        await using var host = new WebhookHost(app);
+
+        var (exitCode, output) = await host.RunAsync("webhooks", "add", "https://example.com/only-tests", "--caller", "tests", "--events", "payment.settled");
+
+        Assert.Equal(0, exitCode);
+        Assert.Contains("payment.settled of tests to https://example.com/only-tests", output);
+        var (_, listed) = await host.RunAsync("webhooks", "list");
+        var line = Assert.Single(listed.Split('\n'), line => line.Contains("https://example.com/only-tests", StringComparison.Ordinal));
+        Assert.Contains("(payment.settled of tests)", line);
+        Assert.Equal(app.CallerId, (await host.GetAsync(Guid.Parse(line.Split(' ')[0]))).CallerId);
+        await RemoveAsync(host, line);
+    }
+
     [Theory]
     [InlineData("webhooks")]
     [InlineData("webhooks", "add")]
@@ -57,6 +73,8 @@ public sealed class WebhookCommandTests(LedgerApp app) : IClassFixture<LedgerApp
     [InlineData("webhooks", "add", "https://example.com/hooks", "--events", "payment.exploded")]
     [InlineData("webhooks", "add", "https://example.com/hooks", "--events", ",")]
     [InlineData("webhooks", "add", "https://example.com/hooks", "--loudly")]
+    [InlineData("webhooks", "add", "https://example.com/hooks", "--caller")]
+    [InlineData("webhooks", "add", "https://example.com/hooks", "--caller", "nobody-by-this-name")]
     [InlineData("webhooks", "pause")]
     [InlineData("webhooks", "pause", "not-an-id")]
     [InlineData("webhooks", "resume", "00000000-0000-0000-0000-000000000000")]

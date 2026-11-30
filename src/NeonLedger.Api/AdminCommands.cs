@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using NeonLedger.Access;
 using NeonLedger.Data;
+using NeonLedger.Ledger;
 using NeonLedger.Payments;
 using NeonLedger.Webhooks;
 
@@ -8,37 +9,43 @@ namespace NeonLedger;
 
 /// <summary>
 /// What the program does when it is run with a command in place of serving requests:
-/// <c>migrate</c>, <c>settle</c>, <c>keys</c> and <c>webhooks</c>. Each runs once and exits,
+/// <c>migrate</c>, <c>settle</c>, <c>integrity</c>, <c>keys</c> and <c>webhooks</c>. Each runs once and exits,
 /// except <c>webhooks deliver</c>, which runs until it is stopped.
 ///
 /// Keys and webhook subscriptions are managed here and not over HTTP. Whoever can run the
 /// program against the database already has more access than any key could grant, so there
 /// is no question of who may issue the first one. And a subscription tells the ledger to
 /// make requests to an address, which is not a thing to let any caller with a key decide.
+///
+/// This is also the only place the whole ledger can be acted on at once. Over HTTP a caller
+/// reaches its own accounts and nothing else; <c>settle</c> and <c>integrity</c> here cover
+/// every caller's.
 /// </summary>
 public static class AdminCommands
 {
     private const string Usage = """
         Commands:
           migrate                                        Apply pending database migrations.
-          settle [--as-of <yyyy-mm-dd>]                  Settle every payment that is due. For a scheduler.
+          settle [--as-of <yyyy-mm-dd>]                  Settle every caller's payments that are due. For a scheduler.
+          integrity                                      Check every account's balance and holds against their sources.
           keys create <caller> [--read-only] [--quiet]   Issue an API key. The key is printed once.
           keys list                                      List keys by caller. Secrets are not stored.
           keys revoke <key-id>                           Stop a key working, from the next request on.
-          webhooks add <url> [--events <a,b>] [--from-start] [--quiet]
-                                                         Send events to a URL. The signing secret is printed once.
+          webhooks add <url> [--caller <name>] [--events <a,b>] [--from-start] [--quiet]
+                                                         Send events to a URL: one caller's, or everyone's. The signing
+                                                         secret is printed once.
           webhooks list                                  List subscriptions and how delivery is going.
           webhooks attempts <id>                         Show the latest delivery attempts for a subscription.
           webhooks pause | resume | remove <id>          Stop delivering, start again where it stopped, or stop for good.
           webhooks deliver [--once]                      Deliver events until stopped. With --once, until none is waiting.
         """;
 
-    public static bool Handles(string[] args) => args is ["migrate" or "settle" or "keys" or "webhooks", ..];
+    public static bool Handles(string[] args) => args is ["migrate" or "settle" or "integrity" or "keys" or "webhooks", ..];
 
     /// <summary>
     /// Runs the command and returns the process exit code: 0, 1 for a settlement run that
-    /// left a batch unsettled or a <c>deliver --once</c> that could not deliver something,
-    /// or 2 for a command that made no sense.
+    /// left a batch unsettled, an integrity check that found a mismatch or a
+    /// <c>deliver --once</c> that could not deliver something, or 2 for a command that made no sense.
     /// </summary>
     public static async Task<int> RunAsync(string[] args, IServiceProvider services, TextWriter output, CancellationToken cancellationToken = default)
     {
@@ -66,6 +73,28 @@ public static class AdminCommands
                 }
 
                 return await SettleAsync(scope.ServiceProvider, asOf, output, cancellationToken);
+
+            case ["integrity"]:
+                var report = await scope.ServiceProvider.GetRequiredService<IntegrityCheck>().RunAsync(ownerId: null, cancellationToken);
+                foreach (var mismatch in report.Mismatches)
+                {
+                    await output.WriteLineAsync($"Account {mismatch.AccountId}: balance is {mismatch.StoredBalance}, its entries add up to {mismatch.BalanceFromEntries}.");
+                }
+
+                foreach (var mismatch in report.HoldMismatches)
+                {
+                    await output.WriteLineAsync($"Account {mismatch.AccountId}: {mismatch.StoredHeld} is held, its pending payments add up to {mismatch.HeldFromPayments}.");
+                }
+
+                if (report.DebitsMinusCredits != 0)
+                {
+                    await output.WriteLineAsync($"Across every entry, debits minus credits is {report.DebitsMinusCredits}. It should be 0.");
+                }
+
+                await output.WriteLineAsync(report.Consistent
+                    ? $"Consistent: {report.AccountsChecked} account(s), every balance and hold matches its source."
+                    : $"Not consistent: {report.AccountsChecked} account(s) checked.");
+                return report.Consistent ? 0 : 1;
 
             case ["keys", "create", var name, .. var options] when options.All(o => o is "--read-only" or "--quiet"):
                 var callerName = name.Trim();
@@ -141,9 +170,15 @@ public static class AdminCommands
                     return 0;
                 }
 
+                var callers = await registry.CallerNamesAsync(cancellationToken);
                 foreach (var subscription in subscriptions)
                 {
                     var types = subscription.EventTypes is null ? "all events" : string.Join(",", subscription.EventTypes);
+                    if (subscription.CallerId is { } only)
+                    {
+                        types += $" of {callers[only]}";
+                    }
+
                     var waiting = await registry.WaitingAsync(subscription, cancellationToken);
                     var behind = waiting == 0 ? "caught up" : $"{waiting} event(s) behind";
                     await output.WriteLineAsync($"{subscription.Id}  {Describe(subscription.Status),-6}  {subscription.Url}  ({types})  {behind}");
@@ -209,6 +244,7 @@ public static class AdminCommands
     private static async Task<int> AddWebhookAsync(WebhookRegistry registry, string url, string[] options, TextWriter output, CancellationToken cancellationToken)
     {
         string[]? types = null;
+        string? callerName = null;
         var fromStart = false;
         var quiet = false;
         for (var i = 0; i < options.Length; i++)
@@ -220,6 +256,9 @@ public static class AdminCommands
                     break;
                 case "--quiet":
                     quiet = true;
+                    break;
+                case "--caller" when i + 1 < options.Length:
+                    callerName = options[++i];
                     break;
                 case "--events" when i + 1 < options.Length:
                     types = [.. options[++i].Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Distinct()];
@@ -242,7 +281,18 @@ public static class AdminCommands
             return 2;
         }
 
-        var added = await registry.AddAsync(url, types, fromStart, cancellationToken);
+        Guid? callerId = null;
+        if (callerName is not null)
+        {
+            callerId = await registry.FindCallerAsync(callerName, cancellationToken);
+            if (callerId is null)
+            {
+                await output.WriteLineAsync($"There is no caller named {callerName}. `keys list` shows the callers that have keys.");
+                return 2;
+            }
+        }
+
+        var added = await registry.AddAsync(url, types, callerId, fromStart, cancellationToken);
         if (quiet)
         {
             await output.WriteLineAsync(added.Secret);
@@ -250,6 +300,11 @@ public static class AdminCommands
         }
 
         var what = types is null ? "every event" : string.Join(", ", types);
+        if (callerName is not null)
+        {
+            what += $" of {callerName}";
+        }
+
         await output.WriteLineAsync($"Subscription {added.Id}: {what} to {added.Url}, {(fromStart ? "from the first event" : "from now on")}.");
         await output.WriteLineAsync("Deliveries are signed with this secret:");
         await output.WriteLineAsync();
@@ -281,7 +336,7 @@ public static class AdminCommands
 
     private static async Task<int> SettleAsync(IServiceProvider services, DateOnly? asOf, TextWriter output, CancellationToken cancellationToken)
     {
-        var result = await services.GetRequiredService<SettlementRunner>().RunAsync(asOf, cancellationToken);
+        var result = await services.GetRequiredService<SettlementRunner>().RunAsync(ownerId: null, asOf, cancellationToken);
         await output.WriteLineAsync(
             $"Settled {result.PaymentsSettled} payment(s) effective on or before {result.AsOf:yyyy-MM-dd}, in {result.Batches.Count} batch(es).");
         foreach (var failure in result.Failed)

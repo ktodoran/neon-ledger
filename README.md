@@ -7,6 +7,7 @@ It keeps accounts, the transactions between them, and payments that take time to
 - **Money is never created or destroyed.** Every transaction's debits equal its credits.
 - **A retry never pays twice.** Writes carry an idempotency key, and a repeat returns the first response.
 - **Two payments cannot spend the same money.** Concurrent writes against one account queue; they do not race. Funds promised to a pending payment are held and cannot be spent by anything else.
+- **One caller's books are closed to another.** Every account belongs to the caller that opened it, and anything that is not yours answers as if it did not exist.
 - **History is not edited.** Posted transactions are append-only, a mistake is corrected by posting a reversal, and a payment's status only moves forward.
 - **Nothing happens silently.** Every change writes an event in the same database transaction, and the feed of those events cannot skip one. Subscribers are sent them in the same order, signed, and retried until they are accepted.
 
@@ -14,9 +15,9 @@ I spent four years building payment and digital banking systems in C#. None of t
 
 ## Status
 
-Built: the ledger core, payments with two lifecycles (instant, and ACH-style pending → settled → returned), settlement runs that settle what is due in batches, an event feed, webhooks that deliver that feed to subscribers, callers that authenticate with API keys, and a browser console that runs against a simulation or against the service itself. Each is complete for what it claims below.
+Built: the ledger core, payments with two lifecycles (instant, and ACH-style pending → settled → returned), settlement runs that settle what is due in batches, an event feed, webhooks that deliver that feed to subscribers, callers that authenticate with API keys and own their accounts, and a browser console that runs against a simulation or against the service itself. Each is complete for what it claims below.
 
-It is not a payments product. Any caller with a key can reach every account, and nothing here talks to a bank or a payment network: a settlement run happens when something starts one, and a return when a caller says so (see [Known limits](#known-limits) and [Roadmap](#roadmap)). It has not run in production.
+It is not a payments product. Nothing here talks to a bank or a payment network: a settlement run happens when something starts one, and a return when a caller says so (see [Known limits](#known-limits) and [Roadmap](#roadmap)). It has not run in production.
 
 ## The console
 
@@ -50,6 +51,7 @@ The important rules are enforced twice: in the application, where a violation be
 | No deadlock between opposing transfers | Payment row first, then accounts in id order | | `ConcurrencyTests` |
 | A retry acts once | Idempotency key committed with the write | Primary key on the caller and the key | `IdempotencyTests`, `PaymentTests`, `AuthenticationTests` |
 | Nothing is read or written without a key, and nothing is written with a read-only one | One fallback policy over every endpoint | The key's hash is stored, never the key | `AuthenticationTests`, `KeyCommandTests` |
+| A caller reaches its own accounts, transactions, payments and events, and nobody else's | Every read and every row lock asks for the id and the owner together | Triggers: an entry's account and transaction share an owner, a payment and its accounts share an owner, and an owner never changes | `OwnershipTests`, `OwnershipDatabaseTests` |
 | History is append-only | No update or delete paths exist | Triggers reject `UPDATE`, `DELETE`, `TRUNCATE` | `DatabaseRuleTests` |
 | A transaction is reversed at most once, and never one that moved a payment | Checked under a lock on the original | Unique index | `ReversalTests`, `SettlementTests` |
 | A payment settles once, however many runs see it | Payment rows locked by the run that takes them; other runs skip them | Trigger: a payment only moves forward | `SettlementConcurrencyTests` |
@@ -62,6 +64,8 @@ The important rules are enforced twice: in the application, where a violation be
 The concurrency tests were checked the hard way. Removing the lock ordering fails the opposing-transfers test; removing the account row lock fails the double-spend test; removing the payment row lock fails the settle-versus-cancel test; ignoring holds in the funds check fails the held-funds test; and dropping the transaction-id filter from the feed fails the out-of-order commit test.
 
 So were the settlement tests: taking the row lock out of a run fails both overlap tests, and leaving a batch's holds in place fails five. The authentication tests were checked the same way. Removing the default policy fails eight tests, ignoring revocation fails two, and letting a read-only key write fails one.
+
+The ownership tests were checked nineteen ways. The owner was taken out of each read, each row lock and each trigger in turn. The scoped settlement run, feed and integrity check were made ledger-wide, and the `settle` command was made scoped. A webhook limited to one caller was sent everyone's events. Each of the nineteen changes failed at least one test.
 
 And the webhook tests. Letting a worker claim a subscription that is already leased fails the overlap test and the stalled-worker test. Saving without checking the lease fails the stalled-worker test and the one that pauses a subscription in the middle of a turn. Carrying on past a failed delivery fails seven tests, dropping the wait between attempts fails three, and leaving the timestamp out of the signature fails three, each of which works the signature out without the ledger's signing code.
 
@@ -289,6 +293,25 @@ No key, or one the ledger does not accept, is a `401` with the code `unauthentic
 
 Keys are managed from the command line and not over HTTP. Whoever can run the program against the database already has more access than any key grants, so there is no first-key problem to solve and no administrative endpoint to protect.
 
+### What a caller owns
+
+Every account belongs to the caller that opened it, and so does everything that follows from it: the transactions posted to it, the payments between its accounts, and their events. All of a caller's keys reach the same books, read-only or not.
+
+A caller reaches nothing else. Another caller's account, transaction or payment answers exactly as one that does not exist does: the same status, the same code, the same words. A transaction or a payment has to stay inside one caller's accounts, so money does not move between callers.
+
+Over HTTP, the operations that sound ledger-wide cover the caller's own books: `GET /v1/accounts`, the event feed, a settlement run and the integrity check. The ledger-wide versions are commands, for whoever operates it:
+
+```bash
+dotnet run --project src/NeonLedger.Api -- settle       # every caller's payments that are due
+dotnet run --project src/NeonLedger.Api -- integrity    # every account; exits 1 if anything disagrees
+```
+
+**A ledger from before this.** Accounts did not always have owners. When the migration that adds them finds a ledger with accounts in it, it gives everything there to one caller named `before-ownership`, because the transactions already posted may join accounts that different callers opened and cannot be divided. That caller has no key until you issue one:
+
+```bash
+dotnet run --project src/NeonLedger.Api -- keys create before-ownership
+```
+
 ## Webhooks
 
 A **subscription** is a URL the ledger sends events to. It gets what a reader of `GET /v1/events` would get, in the same order, without having to ask.
@@ -296,13 +319,14 @@ A **subscription** is a URL the ledger sends events to. It gets what a reader of
 ```bash
 dotnet run --project src/NeonLedger.Api -- webhooks add https://example.com/hooks
 dotnet run --project src/NeonLedger.Api -- webhooks add https://example.com/hooks --events payment.settled,payment.returned
+dotnet run --project src/NeonLedger.Api -- webhooks add https://example.com/hooks --caller billing-service
 dotnet run --project src/NeonLedger.Api -- webhooks list
 dotnet run --project src/NeonLedger.Api -- webhooks attempts <id>      # the last 20 attempts and how each went
 dotnet run --project src/NeonLedger.Api -- webhooks pause <id>         # also: resume, remove
 dotnet run --project src/NeonLedger.Api -- webhooks deliver            # the worker. Runs until stopped.
 ```
 
-`webhooks add` prints the subscription's signing secret once, and `--quiet` prints only the secret. A new subscription gets events from now on; `--from-start` sends it everything the feed holds. The URL must be `https`, except for an address on the same machine.
+`webhooks add` prints the subscription's signing secret once, and `--quiet` prints only the secret. A new subscription gets events from now on; `--from-start` sends it everything the feed holds. `--caller` limits it to one caller's events; without it a subscription carries every caller's, which is for the operator's own systems. The URL must be `https`, except for an address on the same machine.
 
 Nothing is sent by the API process. `webhooks deliver` is a separate, long-running worker that reads the feed and makes the requests. Run one beside the API, or several: they share the work and never deliver to the same subscription at the same time. `webhooks deliver --once` sends what is waiting and exits, with a non-zero code if something could not be delivered.
 
@@ -355,12 +379,12 @@ Post a transaction and the receiver prints a `verified` line for it. Stop the re
 
 ## API
 
-Everything under `/v1` needs an API key, and a `POST` needs one that may write. `GET /health` and the OpenAPI document are open.
+Everything under `/v1` needs an API key, and a `POST` needs one that may write. Every path below reaches the caller's own accounts and what belongs to them; anything else is not found. `GET /health` and the OpenAPI document are open.
 
 | Method and path | What it does |
 |---|---|
 | `POST /v1/accounts` | Open an account: `name`, `currency`, `normalBalance` (`debit` or `credit`), `allowNegative`. |
-| `GET /v1/accounts?limit=&after=` | The accounts, oldest first. Pass `nextAfter` back as `after`. |
+| `GET /v1/accounts?limit=&after=` | The caller's accounts, oldest first. Pass `nextAfter` back as `after`. |
 | `GET /v1/accounts/{id}` | The account with its `balance`, `held` and `available`. |
 | `GET /v1/accounts/{id}/entries?limit=&before=` | The account's entries, newest first, each with the balance after it. Keyset pagination. |
 | `POST /v1/transactions` | Post a transaction of two or more entries. Requires `Idempotency-Key`. |
@@ -369,11 +393,11 @@ Everything under `/v1` needs an API key, and a `POST` needs one that may write. 
 | `POST /v1/payments` | Create a payment: `rail` (`instant` or `ach`), `sourceAccountId`, `destinationAccountId`, `amount`, `description`, and for `ach` an optional `effectiveDate`. Requires `Idempotency-Key`. |
 | `GET /v1/payments/{id}` | A payment, its status and the ledger transactions behind it. |
 | `POST /v1/payments/{id}/settle` | Settle one pending payment now, whatever its effective date. Requires `Idempotency-Key`. |
-| `POST /v1/settlement-runs` | Settle every pending payment effective on or before `asOf` (today if left out), in one transaction per receiving account. No `Idempotency-Key`. |
+| `POST /v1/settlement-runs` | Settle every pending payment of the caller's effective on or before `asOf` (today if left out), in one transaction per receiving account. No `Idempotency-Key`. |
 | `POST /v1/payments/{id}/cancel` | Cancel a pending payment. Requires `Idempotency-Key`. |
 | `POST /v1/payments/{id}/return` | Return a settled payment, with a `reason`, by posting the opposite movement. Requires `Idempotency-Key`. |
-| `GET /v1/events?after=&limit=` | The event feed, oldest first. Pass `nextCursor` back as `after`. |
-| `GET /v1/integrity` | Recompute every balance from the entries and every hold from the pending payments, and report any that disagree. |
+| `GET /v1/events?after=&limit=` | The caller's events, oldest first. Pass `nextCursor` back as `after`. |
+| `GET /v1/integrity` | Recompute each of the caller's balances from its entries and each hold from its pending payments, and report any that disagree. |
 | `GET /health` | Whether the service can reach its database. |
 
 A transaction can have more than two entries, so one payment can carry its fee:
@@ -409,6 +433,14 @@ A transaction can have more than two entries, so one payment can carry its fee:
 
 **Authorization is the default, not an attribute.** One fallback policy covers every endpoint: a caller must be authenticated, and anything but a `GET` needs a key that may write. An endpoint added later is protected without anyone remembering to protect it; the two open ones say so explicitly.
 
+**Not yours is not found, not forbidden.** A `403` for someone else's account would confirm that the id is real. Ids here are not secret, and they turn up in logs and in other systems, so the ledger does not confirm them: the application asks the database for "this id, owned by this caller", and has no separate path for "exists, but not yours" that could come to answer differently. The tests compare the two refusals field by field.
+
+**The owner is part of every lock, not a check after it.** The account lock every write goes through is `WHERE id = ANY(…) AND owner_id = …`. A write cannot reach the funds check, let alone a balance, holding an account that is not the caller's. Checking ownership as a separate step before the lock would leave one more thing that each new write has to remember.
+
+**Each caller is its own book.** A transaction that could credit another caller's account would need answers this ledger does not have yet: who sees it, whose feed it appears in, who may reverse it. Keeping every transaction inside one owner makes all of those the same answer, and lets the database enforce it with a comparison. Money between callers is a real need and a later piece of work, not an oversight.
+
+**Nothing over HTTP sees the whole ledger.** Settling everyone's payments and checking everyone's balances are an operator's jobs, and they are commands, like issuing keys. A key that could see everything would be one more credential to lose, and every endpoint would have a second mode to get wrong.
+
 **A fast hash for keys, on purpose.** Passwords need a slow hash because people choose guessable ones. An API key here is 256 random bits, so there is nothing to guess, and SHA-256 keeps authentication to one indexed read and one hash per request. Every request does that read, with no cache, which is what makes revoking a key take effect at once.
 
 **A hold is a number on the account, not a transfer to a clearing account.** The other common design moves pending funds into a shared clearing account and out again at settlement. That keeps everything as ledger entries, but it posts money that has not moved, and it puts every pending payment in the system through one row. Here a pending payment raises `held` on its own source account. The posted balance stays what a statement would show, the funds check is `balance - held`, and payments from different customers never wait on each other until they settle.
@@ -431,7 +463,7 @@ A transaction can have more than two entries, so one payment can carry its fee:
 
 **Webhooks are delivered by their own process.** The API answers requests and holds no state between them. A background loop inside it would make every copy of the API a worker too, whether or not that was wanted, and would tie delivery to the API's restarts. A separate command scales on its own and can be stopped without anything else noticing.
 
-**Subscriptions are added by an operator, not by a caller.** A subscription tells the ledger to make requests to an address. Offered to anyone with a key, that is a way to make the ledger call things it should not. Until accounts and events belong to callers there is also nobody for a subscription to belong to.
+**Subscriptions are added by an operator, not by a caller.** A subscription tells the ledger to make requests to an address. Offered to anyone with a key, that is a way to make the ledger call things it should not. An operator can limit one to a caller's events, which is the piece that had to wait for events to have owners.
 
 **The database defends its own invariants.** The balanced-transaction rule, append-only history and the payment state machine are triggers and constraints written by hand in the migrations. An application bug, a script or a second service sharing the database cannot commit an unbalanced transaction, rewrite history or move a payment backward.
 
@@ -468,8 +500,10 @@ The server never migrates on start. Apply migrations with `dotnet run --project 
 
 ## Known limits
 
-- **Authentication without tenancy.** Any caller with a key can read every account, and any caller with a write key can post to any of them. There are two permission levels and nothing finer. Accounts are not owned by callers.
-- **Who did it is recorded once.** The caller behind a write is stored with its idempotency key, not on the transaction, the payment or the event.
+- **Callers cannot pay each other.** Every transaction and payment stays inside one caller's accounts. There is no shared account and no way to grant another caller access to one.
+- **No key sees the whole ledger.** An auditor or a reconciliation job that needs every caller's accounts has to use the commands or the database. Within a caller there are two permission levels and nothing finer.
+- **Ids count across the whole ledger.** Entry ids and event cursors are one sequence for all callers, so a caller can tell how busy the ledger is from the gaps, though not what anyone else did.
+- **An owner is not a record of who acted.** A settlement batch posted by the `settle` command belongs to the caller whose payments it settled. Which key sent a request is not stored, beyond the caller its idempotency key belongs to.
 - **Keys do not expire, and failed attempts are not counted.** There is no rate limit or lockout in the service; that belongs in front of it. Every request reads its key from the database.
 - **A settlement run needs something to start it.** The service has no clock of its own: a scheduler has to run `settle` or call the endpoint. The calendar is UTC, with no business days, holidays or cutoff times, and a run for a future date settles early if asked to. There are no files and no connection to a bank or network. Return windows and return codes are not checked; the reason is stored as given.
 - **A refused batch waits for a person.** A run reports it and leaves its payments pending. Nothing retries the payments one at a time to find the one that cannot settle.
@@ -481,14 +515,14 @@ The server never migrates on start. Apply migrations with `dotnet run --project 
 - **Webhook signing secrets are stored as they are.** Signing needs the secret itself, so a hash will not do, and encrypting them with a key held elsewhere is not built. A copy of the database holds working signing secrets. A secret cannot be replaced: a new one means a new subscription.
 - **A subscription that starts "from now" can get a few events from just before**: those written while an older database transaction was still open.
 - **Webhook addresses are checked for `https` and nothing else.** The worker will call whatever the address resolves to, a private one included. That is acceptable only because subscriptions are added from the command line.
-- **Delivery attempts are kept forever**, like idempotency keys. Subscriptions do not belong to callers.
+- **Delivery attempts are kept forever**, like idempotency keys. A subscription can be limited to one caller's events, but callers cannot add or see subscriptions themselves.
 - **Idempotency keys are kept forever.** There is no expiry job.
 - **The integrity check reads every entry.** It is an operational tool for a schedule, not something to call per request.
 
 ## Roadmap
 
-1. **Accounts owned by callers**, so a key reaches only its own, and webhook subscriptions that belong to a caller and carry only its events.
-2. **A settlement calendar**: business days, holidays and cutoff times.
+1. **A settlement calendar**: business days, holidays and cutoff times.
+2. **Money between callers**: a transfer both sides can see, with rules for who may reverse it.
 
 ## License
 

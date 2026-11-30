@@ -99,7 +99,7 @@ public static class PaymentEndpoints
             idempotencyKey!,
             "create_payment",
             command,
-            async ct => Describe(await payments.CreateAsync(command, ct), StatusCodes.Status201Created),
+            async ct => Describe(await payments.CreateAsync(caller.Id, command, ct), StatusCodes.Status201Created),
             cancellationToken);
         return Idempotent.ToResult(result, createdAt: "/v1/payments/");
     }
@@ -111,7 +111,7 @@ public static class PaymentEndpoints
         IdempotentExecutor idempotency,
         CurrentCaller caller,
         CancellationToken cancellationToken) =>
-        TransitionAsync(idempotencyKey, "settle_payment", id, idempotency, caller, ct => payments.SettleAsync(id, ct), cancellationToken);
+        TransitionAsync(idempotencyKey, "settle_payment", id, idempotency, caller, ct => payments.SettleAsync(caller.Id, id, ct), cancellationToken);
 
     private static Task<IResult> CancelAsync(
         Guid id,
@@ -120,7 +120,7 @@ public static class PaymentEndpoints
         IdempotentExecutor idempotency,
         CurrentCaller caller,
         CancellationToken cancellationToken) =>
-        TransitionAsync(idempotencyKey, "cancel_payment", id, idempotency, caller, ct => payments.CancelAsync(id, ct), cancellationToken);
+        TransitionAsync(idempotencyKey, "cancel_payment", id, idempotency, caller, ct => payments.CancelAsync(caller.Id, id, ct), cancellationToken);
 
     private static Task<IResult> ReturnAsync(
         Guid id,
@@ -146,7 +146,7 @@ public static class PaymentEndpoints
             new { id, reason },
             idempotency,
             caller,
-            ct => payments.ReturnAsync(id, reason, ct),
+            ct => payments.ReturnAsync(caller.Id, id, reason, ct),
             cancellationToken);
     }
 
@@ -174,9 +174,10 @@ public static class PaymentEndpoints
         return Idempotent.ToResult(result);
     }
 
-    private static async Task<IResult> GetAsync(Guid id, LedgerDbContext db, CancellationToken cancellationToken)
+    private static async Task<IResult> GetAsync(Guid id, LedgerDbContext db, CurrentCaller caller, CancellationToken cancellationToken)
     {
-        var payment = await db.Payments.AsNoTracking().SingleOrDefaultAsync(p => p.Id == id, cancellationToken);
+        var ownerId = caller.Id;
+        var payment = await db.Payments.AsNoTracking().SingleOrDefaultAsync(p => p.Id == id && p.OwnerId == ownerId, cancellationToken);
         return payment is null
             ? Problems.Result(LedgerError.PaymentNotFound(id))
             : Results.Ok(PaymentResponse.From(payment));

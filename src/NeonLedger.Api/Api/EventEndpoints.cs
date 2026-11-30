@@ -1,4 +1,5 @@
 using System.Text.Json;
+using NeonLedger.Access;
 using NeonLedger.Events;
 
 namespace NeonLedger.Api;
@@ -16,6 +17,7 @@ public static class EventEndpoints
 
     private static async Task<IResult> ListAsync(
         EventLog events,
+        CurrentCaller caller,
         CancellationToken cancellationToken,
         string? after = null,
         int limit = DefaultPageSize)
@@ -36,7 +38,7 @@ public static class EventEndpoints
             return Problems.Validation(errors);
         }
 
-        var stored = await events.ReadAsync(cursor, limit, cancellationToken);
+        var stored = await events.ReadAsync(cursor, limit, caller.Id, cancellationToken);
         var items = stored.Select(e => new EventResponse(e.Cursor.ToString(), e.Type, e.OccurredAt, Parse(e.Payload))).ToList();
         var next = stored.Count > 0 ? stored[^1].Cursor : cursor;
         return Results.Ok(new EventPage(items, next.ToString()));

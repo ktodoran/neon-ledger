@@ -42,9 +42,10 @@ public sealed class SettlementRunner(LedgerDbContext db, LedgerService ledger, E
     /// </summary>
     public const int MaxBatchSize = LedgerService.MaxEntries - 1;
 
+    /// <param name="ownerId">Settle only this caller's payments. Null means everyone's, which only the <c>settle</c> command asks for.</param>
     /// <param name="asOf">Settle payments effective on or before this date. Null means today, in UTC.</param>
     /// <param name="cancellationToken">Stops the run between batches.</param>
-    public async Task<SettlementRunResult> RunAsync(DateOnly? asOf, CancellationToken cancellationToken)
+    public async Task<SettlementRunResult> RunAsync(Guid? ownerId, DateOnly? asOf, CancellationToken cancellationToken)
     {
         if (db.Database.CurrentTransaction is not null)
         {
@@ -58,7 +59,7 @@ public sealed class SettlementRunner(LedgerDbContext db, LedgerService ledger, E
         // Oldest work first. The order is by when the payments were created, not by
         // account id, so that it is the same every time for the same payments.
         var destinations = await db.Payments.AsNoTracking()
-            .Where(p => p.Status == PaymentStatus.Pending && p.EffectiveDate <= date)
+            .Where(p => p.Status == PaymentStatus.Pending && p.EffectiveDate <= date && (ownerId == null || p.OwnerId == ownerId))
             .GroupBy(p => p.DestinationAccountId)
             .Select(group => new { DestinationAccountId = group.Key, First = group.Min(p => p.CreatedAt) })
             .OrderBy(group => group.First)
@@ -120,7 +121,10 @@ public sealed class SettlementRunner(LedgerDbContext db, LedgerService ledger, E
                 .Append(new EntryLine(destination, Direction.Credit, total))
                 .ToList();
             var description = payments.Count == 1 ? "Settlement of 1 payment" : $"Settlement of {payments.Count} payments";
+            // An account has one owner and a payment's accounts share theirs, so every
+            // payment into this account belongs to the same caller, and so does the batch.
             var posted = await ledger.PostAsync(
+                payments[0].OwnerId,
                 new PostTransaction(description, lines),
                 [.. payments.Select(p => new HoldRelease(p.SourceAccountId, p.Amount))],
                 cancellationToken);
@@ -135,7 +139,7 @@ public sealed class SettlementRunner(LedgerDbContext db, LedgerService ledger, E
             foreach (var payment in payments)
             {
                 payment.Settle(posted.Value.Id, now);
-                events.Append(EventTypes.PaymentSettled, PaymentResponse.From(payment));
+                events.Append(payment.OwnerId, EventTypes.PaymentSettled, PaymentResponse.From(payment));
             }
 
             await db.SaveChangesAsync(cancellationToken);

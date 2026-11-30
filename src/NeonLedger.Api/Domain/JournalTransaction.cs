@@ -16,6 +16,9 @@ public sealed class JournalTransaction
 
     public Guid Id { get; private set; }
 
+    /// <summary>The caller that owns every account it touches. A transaction never joins two callers' books.</summary>
+    public Guid OwnerId { get; private set; }
+
     public string Description { get; private set; } = string.Empty;
 
     public string Currency { get; private set; } = string.Empty;
@@ -27,10 +30,11 @@ public sealed class JournalTransaction
 
     public IReadOnlyList<Entry> Entries => _entries;
 
-    public static JournalTransaction Create(string description, string currency, Guid? reverses, DateTimeOffset now) =>
+    public static JournalTransaction Create(Guid ownerId, string description, string currency, Guid? reverses, DateTimeOffset now) =>
         new()
         {
             Id = Guid.CreateVersion7(now),
+            OwnerId = ownerId,
             Description = description,
             Currency = currency,
             PostedAt = Timestamps.ToStoredPrecision(now),

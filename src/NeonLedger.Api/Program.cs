@@ -132,8 +132,8 @@ app.MapGet("/health", async (LedgerDbContext db, CancellationToken cancellationT
             : Results.Json(new { status = "database_unreachable" }, statusCode: StatusCodes.Status503ServiceUnavailable))
     .AllowAnonymous()
     .ExcludeFromDescription();
-app.MapGet("/v1/integrity", async (IntegrityCheck check, CancellationToken cancellationToken) =>
-        Results.Ok(await check.RunAsync(cancellationToken)))
+app.MapGet("/v1/integrity", async (IntegrityCheck check, CurrentCaller caller, CancellationToken cancellationToken) =>
+        Results.Ok(await check.RunAsync(caller.Id, cancellationToken)))
     .WithTags("Operations")
     .Produces<IntegrityReport>();
 app.MapAccountEndpoints();

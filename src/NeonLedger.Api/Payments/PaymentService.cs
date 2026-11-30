@@ -31,18 +31,18 @@ public sealed record CreatePayment(
 /// </summary>
 public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, EventLog events, TimeProvider clock)
 {
-    public Task<Result<Payment>> CreateAsync(CreatePayment command, CancellationToken cancellationToken) =>
+    public Task<Result<Payment>> CreateAsync(Guid ownerId, CreatePayment command, CancellationToken cancellationToken) =>
         command.Rail == PaymentRail.Instant
-            ? CreateInstantAsync(command, cancellationToken)
-            : CreatePendingAsync(command, cancellationToken);
+            ? CreateInstantAsync(ownerId, command, cancellationToken)
+            : CreatePendingAsync(ownerId, command, cancellationToken);
 
     /// <summary>
     /// Moves the money for one pending payment now, whatever its effective date, and lifts its
     /// hold in the same step. Settlement runs do the same for everything that is due, in batches.
     /// </summary>
-    public async Task<Result<Payment>> SettleAsync(Guid paymentId, CancellationToken cancellationToken)
+    public async Task<Result<Payment>> SettleAsync(Guid ownerId, Guid paymentId, CancellationToken cancellationToken)
     {
-        var payment = await LockAsync(paymentId, cancellationToken);
+        var payment = await LockAsync(ownerId, paymentId, cancellationToken);
         if (payment is null)
         {
             return LedgerError.PaymentNotFound(paymentId);
@@ -54,6 +54,7 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
         }
 
         var posted = await ledger.PostAsync(
+            payment.OwnerId,
             Movement(payment.Description, payment.SourceAccountId, payment.DestinationAccountId, payment.Amount, payment.Id),
             new HoldRelease(payment.SourceAccountId, payment.Amount),
             cancellationToken);
@@ -67,9 +68,9 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
     }
 
     /// <summary>Stops a pending payment and gives the held funds back.</summary>
-    public async Task<Result<Payment>> CancelAsync(Guid paymentId, CancellationToken cancellationToken)
+    public async Task<Result<Payment>> CancelAsync(Guid ownerId, Guid paymentId, CancellationToken cancellationToken)
     {
-        var payment = await LockAsync(paymentId, cancellationToken);
+        var payment = await LockAsync(ownerId, paymentId, cancellationToken);
         if (payment is null)
         {
             return LedgerError.PaymentNotFound(paymentId);
@@ -80,7 +81,7 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
             return LedgerError.InvalidPaymentState(paymentId, "canceled", $"it is {Name(payment.Status)}, not pending");
         }
 
-        var accounts = await ledger.LockAccountsAsync([payment.SourceAccountId], cancellationToken);
+        var accounts = await ledger.LockAccountsAsync(payment.OwnerId, [payment.SourceAccountId], cancellationToken);
         accounts[payment.SourceAccountId].ReleaseHold(payment.Amount);
         payment.Cancel(clock.GetUtcNow());
         return await SaveAsync(payment, EventTypes.PaymentCanceled, cancellationToken);
@@ -92,9 +93,9 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
     /// carry other payments too. Refused if the money is no longer in the destination
     /// account; the payment then stays settled.
     /// </summary>
-    public async Task<Result<Payment>> ReturnAsync(Guid paymentId, string reason, CancellationToken cancellationToken)
+    public async Task<Result<Payment>> ReturnAsync(Guid ownerId, Guid paymentId, string reason, CancellationToken cancellationToken)
     {
-        var payment = await LockAsync(paymentId, cancellationToken);
+        var payment = await LockAsync(ownerId, paymentId, cancellationToken);
         if (payment is null)
         {
             return LedgerError.PaymentNotFound(paymentId);
@@ -111,6 +112,7 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
         }
 
         var posted = await ledger.PostAsync(
+            payment.OwnerId,
             Movement(ReturnDescription(payment), payment.DestinationAccountId, payment.SourceAccountId, payment.Amount, payment.Id),
             cancellationToken);
         if (!posted.IsSuccess)
@@ -122,13 +124,14 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
         return await SaveAsync(payment, EventTypes.PaymentReturned, cancellationToken);
     }
 
-    private async Task<Result<Payment>> CreateInstantAsync(CreatePayment command, CancellationToken cancellationToken)
+    private async Task<Result<Payment>> CreateInstantAsync(Guid ownerId, CreatePayment command, CancellationToken cancellationToken)
     {
         // The ledger checks the accounts, the currency and the funds, under its own locks.
         // The payment's id is chosen first so its entries can carry it.
         var now = clock.GetUtcNow();
         var id = Guid.CreateVersion7(now);
         var posted = await ledger.PostAsync(
+            ownerId,
             Movement(command.Description, command.SourceAccountId, command.DestinationAccountId, command.Amount, id),
             cancellationToken);
         if (!posted.IsSuccess)
@@ -138,6 +141,7 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
 
         var payment = Payment.Create(
             id,
+            ownerId,
             command.Rail,
             command.SourceAccountId,
             command.DestinationAccountId,
@@ -148,24 +152,24 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
             now);
         payment.Settle(posted.Value.Id, now);
         db.Payments.Add(payment);
-        events.Append(EventTypes.PaymentCreated, PaymentResponse.From(payment));
+        events.Append(ownerId, EventTypes.PaymentCreated, PaymentResponse.From(payment));
         return await SaveAsync(payment, EventTypes.PaymentSettled, cancellationToken);
     }
 
-    private async Task<Result<Payment>> CreatePendingAsync(CreatePayment command, CancellationToken cancellationToken)
+    private async Task<Result<Payment>> CreatePendingAsync(Guid ownerId, CreatePayment command, CancellationToken cancellationToken)
     {
         // Only the source is locked: it is the one whose hold changes. The destination is
         // read without a lock, because nothing about it changes until settlement and its
         // currency never does. That keeps an account many payments point at, such as a
         // settlement account, out of the way while payments are only pending.
-        var accounts = await ledger.LockAccountsAsync([command.SourceAccountId], cancellationToken);
+        var accounts = await ledger.LockAccountsAsync(ownerId, [command.SourceAccountId], cancellationToken);
         if (!accounts.TryGetValue(command.SourceAccountId, out var source))
         {
             return LedgerError.AccountNotFound(command.SourceAccountId);
         }
 
         var destinationCurrency = await db.Accounts
-            .Where(a => a.Id == command.DestinationAccountId)
+            .Where(a => a.Id == command.DestinationAccountId && a.OwnerId == ownerId)
             .Select(a => a.Currency)
             .SingleOrDefaultAsync(cancellationToken);
         if (destinationCurrency is null)
@@ -195,6 +199,7 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
         var now = clock.GetUtcNow();
         var payment = Payment.Create(
             Guid.CreateVersion7(now),
+            ownerId,
             command.Rail,
             source.Id,
             command.DestinationAccountId,
@@ -209,7 +214,7 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
 
     private async Task<Result<Payment>> SaveAsync(Payment payment, string eventType, CancellationToken cancellationToken)
     {
-        events.Append(eventType, PaymentResponse.From(payment));
+        events.Append(payment.OwnerId, eventType, PaymentResponse.From(payment));
         await db.SaveChangesAsync(cancellationToken);
         return payment;
     }
@@ -218,7 +223,7 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
     /// Locks the payment row, so two requests that act on one payment run one after
     /// the other and the second sees the status the first left.
     /// </summary>
-    private async Task<Payment?> LockAsync(Guid paymentId, CancellationToken cancellationToken)
+    private async Task<Payment?> LockAsync(Guid ownerId, Guid paymentId, CancellationToken cancellationToken)
     {
         if (db.Database.CurrentTransaction is null)
         {
@@ -226,7 +231,7 @@ public sealed class PaymentService(LedgerDbContext db, LedgerService ledger, Eve
         }
 
         var rows = await db.Payments
-            .FromSql($"SELECT * FROM payments WHERE id = {paymentId} FOR UPDATE")
+            .FromSql($"SELECT * FROM payments WHERE id = {paymentId} AND owner_id = {ownerId} FOR UPDATE")
             .ToListAsync(cancellationToken);
         return rows.SingleOrDefault();
     }

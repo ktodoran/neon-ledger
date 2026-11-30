@@ -28,10 +28,10 @@ The console keeps the key in memory for as long as the page is open. It is not w
 
 When connected:
 
-- The console shows what that ledger holds: every account, and a journal and payments table built from its whole event feed. It reads the ledger again every four seconds, so a request sent with `curl` shows up too.
+- The console shows what the key's caller holds in that ledger: its accounts, and a journal and payments table built from its events. Another caller's accounts are not there. It reads the ledger again every four seconds, so a request sent with `curl` shows up too.
 - The tour opens three new accounts for itself and leaves the others alone.
 - The "race" trial sends two withdrawals at the same moment, and the ledger's row lock decides which one loses.
-- The integrity check runs when you press "Check the books", not after every request. On a real ledger it reads every entry.
+- The integrity check runs when you press "Check the books", not after every request. On a real ledger it reads every entry in the caller's accounts.
 
 Only an address on the same machine is accepted (`localhost`, `127.0.0.1` or `[::1]`), so the key is never sent anywhere else. A read-only key connects and shows everything; every button that writes is answered with the ledger's `403`.
 
@@ -97,7 +97,7 @@ npm run parity       # needs a running ledger
 
 ## Known limits
 
-- Connected, the console reads the whole event feed and every account. That suits a ledger on your machine, not a busy one.
+- Connected, the console reads the caller's whole event feed and every one of its accounts. That suits a ledger on your machine, not a caller with years of history.
 - Amounts in the forms are US dollars, and the accounts the console opens are USD.
 - A returned payment is always returned as `R01`.
 - Dates are UTC calendar dates, as in the ledger. Late in the day in the Americas, "today" is already tomorrow there.

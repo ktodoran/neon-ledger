@@ -21,6 +21,9 @@ public sealed class EventRecord
     /// </summary>
     public long Txid { get; private set; }
 
+    /// <summary>The caller whose transaction or payment this is about.</summary>
+    public Guid OwnerId { get; private set; }
+
     public string Type { get; private set; } = string.Empty;
 
     /// <summary>JSON, in the same shape the API returns for the thing that changed.</summary>
@@ -28,6 +31,6 @@ public sealed class EventRecord
 
     public DateTimeOffset OccurredAt { get; private set; }
 
-    public static EventRecord Create(string type, string payload, DateTimeOffset now) =>
-        new() { Type = type, Payload = payload, OccurredAt = now };
+    public static EventRecord Create(Guid ownerId, string type, string payload, DateTimeOffset now) =>
+        new() { OwnerId = ownerId, Type = type, Payload = payload, OccurredAt = now };
 }

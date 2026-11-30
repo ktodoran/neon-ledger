@@ -162,7 +162,7 @@ public sealed class WebhookDeliveryTests(LedgerApp app) : IClassFixture<LedgerAp
     public void The_wait_after_a_failure_grows_to_an_hour_and_stays_there()
     {
         var now = DateTimeOffset.UnixEpoch;
-        var subscription = WebhookSubscription.Create("https://example.com/hooks", null, EventCursor.Start, now);
+        var subscription = WebhookSubscription.Create("https://example.com/hooks", null, null, EventCursor.Start, now);
 
         var waits = new List<double>();
         for (var i = 0; i < 8; i++)
@@ -216,6 +216,38 @@ public sealed class WebhookDeliveryTests(LedgerApp app) : IClassFixture<LedgerAp
 
         Assert.Equal(["payment.created", "payment.canceled"], host.Receiver.Deliveries.Select(d => d.EventType));
         Assert.All(host.Receiver.Deliveries, d => Assert.Equal(payment.Id, IdOf(d.Event)));
+    }
+
+    [Fact]
+    public async Task A_subscription_for_one_caller_is_sent_that_callers_events_and_is_not_stirred_by_anyone_elses()
+    {
+        var (payer, payee) = await app.CreatePairBehindFeedAsync();
+        var other = await app.NewCallerAsync($"webhook-other-{Guid.NewGuid():N}");
+        var (theirPayer, theirPayee) = await other.CreatePairBehindFeedAsync();
+        await using var host = new WebhookHost(app);
+        var everyones = host.Receiver;
+        var theirs = host.NewReceiver();
+        await host.SubscribeAsync();
+        var scoped = await host.SubscribeAsync(url: theirs.Url, callerId: other.CallerId);
+        var posted = new List<(Guid Id, bool Theirs)>();
+        for (var i = 1; i <= 3; i++)
+        {
+            posted.Add(((await app.PostOkAsync($"Ours {i}", Debit(payer, i), Credit(payee, i))).Id, false));
+            posted.Add(((await other.PostOkAsync($"Theirs {i}", Debit(theirPayer, i), Credit(theirPayee, i))).Id, true));
+        }
+
+        await host.DeliverUntilAsync(() => everyones.Deliveries.Count >= 6 && theirs.Deliveries.Count >= 3);
+
+        Assert.Equal(posted.Select(p => p.Id), everyones.Deliveries.Select(d => IdOf(d.Event)));
+        Assert.Equal(posted.Where(p => p.Theirs).Select(p => p.Id), theirs.Deliveries.Select(d => IdOf(d.Event)));
+
+        // An event that is not this caller's gives the worker nothing to do for the subscription.
+        var caughtUp = await host.GetAsync(scoped.Id);
+        var ours = await app.PostOkAsync("Ours again", Debit(payer, 1), Credit(payee, 1));
+        await host.DeliverUntilAsync(() => everyones.Deliveries.Any(d => IdOf(d.Event) == ours.Id));
+
+        Assert.Equal(3, theirs.Deliveries.Count);
+        Assert.Equal(caughtUp.LeaseId, (await host.GetAsync(scoped.Id)).LeaseId);
     }
 
     [Fact]

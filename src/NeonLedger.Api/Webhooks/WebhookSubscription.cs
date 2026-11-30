@@ -55,6 +55,9 @@ public sealed class WebhookSubscription
     /// <summary>The event types it wants. Null means all of them.</summary>
     public string[]? EventTypes { get; private set; }
 
+    /// <summary>The caller whose events it carries. Null means every caller's, for an operator's own subscriber.</summary>
+    public Guid? CallerId { get; private set; }
+
     public WebhookStatus Status { get; private set; }
 
     /// <summary>The last event dealt with: delivered, or passed over as a type it does not want.</summary>
@@ -86,7 +89,7 @@ public sealed class WebhookSubscription
 
     public EventCursor Cursor => new(CursorTxid, CursorId);
 
-    public static WebhookSubscription Create(string url, string[]? eventTypes, EventCursor startAfter, DateTimeOffset now)
+    public static WebhookSubscription Create(string url, string[]? eventTypes, Guid? callerId, EventCursor startAfter, DateTimeOffset now)
     {
         var at = Timestamps.ToStoredPrecision(now);
         return new WebhookSubscription
@@ -95,6 +98,7 @@ public sealed class WebhookSubscription
             Url = url,
             Secret = $"whsec_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32))}",
             EventTypes = eventTypes,
+            CallerId = callerId,
             Status = WebhookStatus.Active,
             CursorTxid = startAfter.Txid,
             CursorId = startAfter.Id,

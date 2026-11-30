@@ -114,12 +114,12 @@ public sealed class WebhookHost : IAsyncDisposable
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    public async Task<WebhookSubscription> SubscribeAsync(string[]? eventTypes = null, bool fromStart = false, string? url = null)
+    public async Task<WebhookSubscription> SubscribeAsync(string[]? eventTypes = null, bool fromStart = false, string? url = null, Guid? callerId = null)
     {
         url ??= Receiver.Url;
         _urls.Add(url);
         await using var scope = _factory.Services.CreateAsyncScope();
-        return await scope.ServiceProvider.GetRequiredService<WebhookRegistry>().AddAsync(url, eventTypes, fromStart, Ct);
+        return await scope.ServiceProvider.GetRequiredService<WebhookRegistry>().AddAsync(url, eventTypes, callerId, fromStart, Ct);
     }
 
     /// <summary>Runs a command the way the program does, with its output captured.</summary>

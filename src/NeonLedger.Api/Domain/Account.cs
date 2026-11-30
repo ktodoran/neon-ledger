@@ -10,6 +10,9 @@ public sealed class Account
 
     public Guid Id { get; private set; }
 
+    /// <summary>The caller the account belongs to. Nobody else can see it or touch it.</summary>
+    public Guid OwnerId { get; private set; }
+
     public string Name { get; private set; } = string.Empty;
 
     /// <summary>ISO 4217 code. An account holds one currency for its whole life.</summary>
@@ -38,10 +41,11 @@ public sealed class Account
 
     public DateTimeOffset CreatedAt { get; private set; }
 
-    public static Account Open(string name, string currency, Direction normalBalance, bool allowNegative, DateTimeOffset now) =>
+    public static Account Open(Guid ownerId, string name, string currency, Direction normalBalance, bool allowNegative, DateTimeOffset now) =>
         new()
         {
             Id = Guid.CreateVersion7(now),
+            OwnerId = ownerId,
             Name = name,
             Currency = currency,
             NormalBalance = normalBalance,

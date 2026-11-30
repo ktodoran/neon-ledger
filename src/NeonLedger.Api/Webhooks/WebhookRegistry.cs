@@ -38,16 +38,27 @@ public sealed class WebhookRegistry(LedgerDbContext db, EventLog events, TimePro
 
     /// <param name="url">Where to send events. Checked with <see cref="WhyNot"/> first.</param>
     /// <param name="eventTypes">The types to send. Null for all.</param>
+    /// <param name="callerId">Send only this caller's events. Null for every caller's.</param>
     /// <param name="fromStart">Send everything the feed holds. Otherwise only what happens from now on.</param>
     /// <param name="cancellationToken">Cancels the save.</param>
-    public async Task<WebhookSubscription> AddAsync(string url, string[]? eventTypes, bool fromStart, CancellationToken cancellationToken)
+    public async Task<WebhookSubscription> AddAsync(string url, string[]? eventTypes, Guid? callerId, bool fromStart, CancellationToken cancellationToken)
     {
         var after = fromStart ? EventCursor.Start : await events.EndAsync(cancellationToken);
-        var subscription = WebhookSubscription.Create(url, eventTypes, after, clock.GetUtcNow());
+        var subscription = WebhookSubscription.Create(url, eventTypes, callerId, after, clock.GetUtcNow());
         db.WebhookSubscriptions.Add(subscription);
         await db.SaveChangesAsync(cancellationToken);
         return subscription;
     }
+
+    /// <summary>The id of the caller with this name, or null if there is none.</summary>
+    public async Task<Guid?> FindCallerAsync(string name, CancellationToken cancellationToken) =>
+        await db.Callers.Where(c => c.Name == name).Select(c => (Guid?)c.Id).SingleOrDefaultAsync(cancellationToken);
+
+    /// <summary>The names of the callers some subscriptions are limited to, by caller id.</summary>
+    public Task<Dictionary<Guid, string>> CallerNamesAsync(CancellationToken cancellationToken) =>
+        db.Callers.AsNoTracking()
+            .Where(c => db.WebhookSubscriptions.Any(s => s.CallerId == c.Id))
+            .ToDictionaryAsync(c => c.Id, c => c.Name, cancellationToken);
 
     public Task<List<WebhookSubscription>> ListAsync(CancellationToken cancellationToken) =>
         db.WebhookSubscriptions.AsNoTracking()
@@ -57,7 +68,7 @@ public sealed class WebhookRegistry(LedgerDbContext db, EventLog events, TimePro
 
     /// <summary>How many events the feed holds that a subscription has not got to yet, wanted or not.</summary>
     public Task<int> WaitingAsync(WebhookSubscription subscription, CancellationToken cancellationToken) =>
-        events.CountAfterAsync(subscription.Cursor, cancellationToken);
+        events.CountAfterAsync(subscription.Cursor, subscription.CallerId, cancellationToken);
 
     public Task<List<WebhookAttempt>> RecentAttemptsAsync(Guid id, int count, CancellationToken cancellationToken) =>
         db.WebhookAttempts.AsNoTracking()

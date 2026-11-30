@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
+using NeonLedger.Access;
 using NeonLedger.Data;
 using NeonLedger.Domain;
 using NeonLedger.Ledger;
@@ -34,6 +35,7 @@ public static partial class AccountEndpoints
         CreateAccountRequest request,
         LedgerDbContext db,
         TimeProvider clock,
+        CurrentCaller caller,
         CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
@@ -62,7 +64,7 @@ public static partial class AccountEndpoints
             return Problems.Validation(errors);
         }
 
-        var account = Account.Open(name!, request.Currency!, request.NormalBalance!.Value, request.AllowNegative, clock.GetUtcNow());
+        var account = Account.Open(caller.Id, name!, request.Currency!, request.NormalBalance!.Value, request.AllowNegative, clock.GetUtcNow());
         db.Accounts.Add(account);
         await db.SaveChangesAsync(cancellationToken);
 
@@ -71,6 +73,7 @@ public static partial class AccountEndpoints
 
     private static async Task<IResult> ListAsync(
         LedgerDbContext db,
+        CurrentCaller caller,
         CancellationToken cancellationToken,
         int limit = DefaultPageSize,
         string? after = null)
@@ -101,8 +104,9 @@ public static partial class AccountEndpoints
 
         // Keyset pagination on the primary key. Ids are version 7 UUIDs, which PostgreSQL
         // orders by the time inside them, so this is oldest first, to the millisecond.
+        var ownerId = caller.Id;
         var rows = await db.Accounts.AsNoTracking()
-            .Where(a => cursor == null || a.Id > cursor)
+            .Where(a => a.OwnerId == ownerId && (cursor == null || a.Id > cursor))
             .OrderBy(a => a.Id)
             .Take(limit + 1)
             .ToListAsync(cancellationToken);
@@ -111,9 +115,11 @@ public static partial class AccountEndpoints
         return Results.Ok(new AccountPage(items, hasMore ? items[^1].Id : null));
     }
 
-    private static async Task<IResult> GetAsync(Guid id, LedgerDbContext db, CancellationToken cancellationToken)
+    private static async Task<IResult> GetAsync(Guid id, LedgerDbContext db, CurrentCaller caller, CancellationToken cancellationToken)
     {
-        var account = await db.Accounts.AsNoTracking().SingleOrDefaultAsync(a => a.Id == id, cancellationToken);
+        // Another caller's account is not found, in the same words as one that does not exist.
+        var ownerId = caller.Id;
+        var account = await db.Accounts.AsNoTracking().SingleOrDefaultAsync(a => a.Id == id && a.OwnerId == ownerId, cancellationToken);
         return account is null
             ? Problems.Result(LedgerError.AccountNotFound(id) with { Status = StatusCodes.Status404NotFound })
             : Results.Ok(AccountResponse.From(account));
@@ -122,6 +128,7 @@ public static partial class AccountEndpoints
     private static async Task<IResult> ListEntriesAsync(
         Guid id,
         LedgerDbContext db,
+        CurrentCaller caller,
         CancellationToken cancellationToken,
         int limit = DefaultPageSize,
         long? before = null)
@@ -131,7 +138,8 @@ public static partial class AccountEndpoints
             return Problems.Validation(new() { ["limit"] = [$"limit must be between 1 and {MaxPageSize}."] });
         }
 
-        if (!await db.Accounts.AnyAsync(a => a.Id == id, cancellationToken))
+        var ownerId = caller.Id;
+        if (!await db.Accounts.AnyAsync(a => a.Id == id && a.OwnerId == ownerId, cancellationToken))
         {
             return Problems.Result(LedgerError.AccountNotFound(id) with { Status = StatusCodes.Status404NotFound });
         }

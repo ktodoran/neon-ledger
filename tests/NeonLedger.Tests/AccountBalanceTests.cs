@@ -16,7 +16,7 @@ public sealed class AccountBalanceTests
         Direction entry,
         long expected)
     {
-        var account = Account.Open("Test", "USD", normalBalance, allowNegative: true, Now);
+        var account = Account.Open(Guid.NewGuid(), "Test", "USD", normalBalance, allowNegative: true, Now);
 
         Assert.Equal(expected, account.Apply(entry, 250));
         Assert.Equal(expected, account.Balance);
@@ -25,7 +25,7 @@ public sealed class AccountBalanceTests
     [Fact]
     public void A_balance_that_would_overflow_throws_instead_of_wrapping()
     {
-        var account = Account.Open("Test", "USD", Direction.Credit, allowNegative: true, Now);
+        var account = Account.Open(Guid.NewGuid(), "Test", "USD", Direction.Credit, allowNegative: true, Now);
         account.Apply(Direction.Credit, long.MaxValue);
 
         Assert.Throws<OverflowException>(() => account.Apply(Direction.Credit, 1));
@@ -36,7 +36,7 @@ public sealed class AccountBalanceTests
     {
         var precise = new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero).AddTicks(1_234_567);
 
-        var account = Account.Open("Test", "USD", Direction.Credit, allowNegative: false, precise);
+        var account = Account.Open(Guid.NewGuid(), "Test", "USD", Direction.Credit, allowNegative: false, precise);
 
         Assert.Equal(precise.AddTicks(-7), account.CreatedAt);
     }

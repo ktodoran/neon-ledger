@@ -26,7 +26,7 @@ public sealed class DatabaseRuleTests(LedgerApp app) : IClassFixture<LedgerApp>
         await ExecuteAsync(
             connection,
             $"""
-            INSERT INTO transactions (id, description, currency, posted_at) VALUES ('{id}', 'Hand-written', 'USD', now());
+            INSERT INTO transactions (id, owner_id, description, currency, posted_at) VALUES ('{id}', '{app.CallerId}', 'Hand-written', 'USD', now());
             INSERT INTO entries (transaction_id, account_id, direction, amount, balance_after) VALUES ('{id}', '{payer.Id}', 'debit', 500, 500);
             INSERT INTO entries (transaction_id, account_id, direction, amount, balance_after) VALUES ('{id}', '{payee.Id}', 'credit', 400, 400);
             """);
@@ -82,7 +82,7 @@ public sealed class DatabaseRuleTests(LedgerApp app) : IClassFixture<LedgerApp>
         var error = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(
             connection,
             $"""
-            INSERT INTO transactions (id, description, currency, posted_at) VALUES ('{id}', 'Hand-written', 'USD', now());
+            INSERT INTO transactions (id, owner_id, description, currency, posted_at) VALUES ('{id}', '{app.CallerId}', 'Hand-written', 'USD', now());
             INSERT INTO entries (transaction_id, account_id, direction, amount, balance_after) VALUES ('{id}', '{payer.Id}', 'debit', -5, 0);
             """));
 
