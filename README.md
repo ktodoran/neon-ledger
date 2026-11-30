@@ -477,7 +477,7 @@ A transaction can have more than two entries, so one payment can carry its fee:
 dotnet test
 ```
 
-Most tests drive the real application over HTTP, in process, against a real PostgreSQL. By default the run starts a throwaway PostgreSQL container, so Docker is the only requirement. To use a server you already have, set `NEON_LEDGER_TEST_POSTGRES` to a connection string for a user that may create databases. Each test class gets its own freshly migrated database.
+Most tests drive the real application over HTTP, in process, against a real PostgreSQL. By default the run starts a throwaway PostgreSQL container, so Docker is the only requirement. To use a server you already have, set `NEON_LEDGER_TEST_POSTGRES` to a connection string for a user that may create databases. Each test class gets its own freshly migrated database, and the tests in a class run in a different order every run, so one that leans on another fails here and not on someone else's machine. A failed run prints its seed; `NEON_LEDGER_TEST_ORDER=<seed> dotnet test` repeats the order.
 
 CI runs formatting, a build with warnings as errors, and the tests on every push. The console has its own job: lint, formatting, its tests and a build. A third job starts the ledger and runs the console's parity script against it:
 

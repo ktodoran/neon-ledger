@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using NeonLedger.Api;
 using NeonLedger.Data;
+using NeonLedger.Events;
 using NeonLedger.Webhooks;
 
 namespace NeonLedger.Tests.Infrastructure;
@@ -155,6 +156,17 @@ public sealed class WebhookHost : IAsyncDisposable
             Assert.True(DateTimeOffset.UtcNow < deadline, "The expected deliveries were not made.");
             await Task.Delay(25, Ct);
         }
+    }
+
+    /// <summary>
+    /// The cursors of every readable event, whoever it belongs to. A caller's own feed is
+    /// only part of this once another caller has used the same database.
+    /// </summary>
+    public async Task<List<string>> WholeFeedAsync()
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var events = await scope.ServiceProvider.GetRequiredService<EventLog>().ReadAsync(EventCursor.Start, 100_000, ownerId: null, Ct);
+        return [.. events.Select(e => e.Cursor.ToString())];
     }
 
     public async Task<WebhookSubscription> GetAsync(Guid id)

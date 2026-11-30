@@ -38,6 +38,12 @@ public sealed class LedgerApp(PostgresServer server) : LedgerCaller, IAsyncLifet
         {
             builder.UseEnvironment("Production");
             builder.UseSetting("ConnectionStrings:Ledger", _connectionString);
+
+            // A failed run prints everything the application logged. Keep that to what
+            // matters: no line per request, and not the probe for the migration history
+            // table, which fails by design on a new database.
+            builder.UseSetting("Logging:LogLevel:Default", "Warning");
+            builder.UseSetting("Logging:LogLevel:Microsoft.EntityFrameworkCore.Database.Command", "None");
         });
 
         await using var scope = _factory.Services.CreateAsyncScope();

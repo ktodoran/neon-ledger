@@ -268,8 +268,10 @@ public sealed class WebhookDeliveryTests(LedgerApp app) : IClassFixture<LedgerAp
         await host.DeliverUntilAsync(() => fromNow.Deliveries.Any(d => IdOf(d.Event) == after.Id) && fromStart.Deliveries.Any(d => IdOf(d.Event) == after.Id));
 
         Assert.Equal(after.Id, IdOf(Assert.Single(fromNow.Deliveries).Event));
-        var everything = await app.ReadEventsUntilAsync(all => all.Any(e => IdOf(e) == after.Id));
-        Assert.Equal(everything.Select(e => e.Cursor), fromStart.Deliveries.Select(d => d.DeliveryId));
+
+        // Everything means every caller's, so it is compared with the whole feed and not
+        // with this caller's reading of it: other tests in the class bring other callers.
+        Assert.Equal(await host.WholeFeedAsync(), fromStart.Deliveries.Select(d => d.DeliveryId));
         Assert.Contains(fromStart.Deliveries, d => IdOf(d.Event) == before.Id);
     }
 
